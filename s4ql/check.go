@@ -89,8 +89,8 @@ func checkAffected(res sql.Result) error {
 
 // SaveTransition of the check with the given ID to the given status, and the alert about it, in one
 // transaction, so the alert is saved if and only if the transition is. Saving the same transition and
-// alert again changes nothing.
-// Returns [model.ErrCheckNotFound] if there is no check with the ID.
+// alert again changes nothing, also once the check is deleted.
+// Returns [model.ErrCheckNotFound] if there is no check with the ID, and the alert wasn't saved before.
 func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error {
 	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -105,7 +105,10 @@ func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model
 		return errors.Wrap(err, "error updating check status")
 	}
 	if err := checkAffected(res); err != nil {
-		return err
+		if !errors.Is(err, model.ErrCheckNotFound) {
+			return err
+		}
+		return alertSaved(ctx, tx, alert.ID)
 	}
 
 	_, err = tx.ExecContext(ctx, `insert into alerts (id, check_id, check_kind, check_name, status, time) values (?, ?, ?, ?, ?, ?)
@@ -117,6 +120,20 @@ func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model
 
 	if err := tx.Commit(); err != nil {
 		return errors.Wrap(err, "error committing transition")
+	}
+	return nil
+}
+
+// alertSaved returns nil if the alert with the given ID is saved, and [model.ErrCheckNotFound] if not,
+// for a transition whose check doesn't exist.
+func alertSaved(ctx context.Context, tx *sql.Tx, id model.ID) error {
+	var found string
+	err := tx.QueryRowContext(ctx, `select id from alerts where id = ?`, string(id)).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.ErrCheckNotFound
+	}
+	if err != nil {
+		return errors.Wrap(err, "error querying alert")
 	}
 	return nil
 }

@@ -132,6 +132,26 @@ func TestDatabase_SaveTransition(t *testing.T) {
 		is.Equal(t, 1, len(alerts))
 		is.Equal(t, alert, alerts[0])
 	})
+
+	t.Run("returns nil without writing when saving a saved transition again after its check was deleted", func(t *testing.T) {
+		t.Parallel()
+
+		db := s4qltest.NewDatabase(t)
+		c := newOutbound()
+		is.NotError(t, db.CreateCheck(t.Context(), c))
+
+		down := created.Add(time.Hour)
+		alert := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusDown, Time: down}
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, alert))
+		is.NotError(t, db.DeleteCheck(t.Context(), c.ID))
+		before := s4qltest.CountCommits(t, db)
+
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, alert))
+		is.Equal(t, before, s4qltest.CountCommits(t, db))
+
+		other := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusUp, Time: down.Add(time.Hour)}
+		is.Error(t, model.ErrCheckNotFound, db.SaveTransition(t.Context(), c.ID, model.StatusUp, other.Time, other))
+	})
 }
 
 func TestDatabase_GetAlerts(t *testing.T) {
