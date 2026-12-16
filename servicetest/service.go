@@ -125,10 +125,11 @@ func (t *testWriter) Write(p []byte) (n int, err error) {
 // Clock which is fake: time moves only with [Clock.Advance], sleeping returns at once without moving
 // it, and a timeout is done only when the clock is advanced to its deadline.
 type Clock struct {
-	mu       sync.Mutex
-	now      time.Time
-	sleeps   []time.Duration
-	timeouts []timeout
+	mu        sync.Mutex
+	now       time.Time
+	sleeps    []time.Duration
+	timeouts  []timeout
+	durations []time.Duration
 }
 
 type timeout struct {
@@ -168,7 +169,15 @@ func (c *Clock) WithTimeout(ctx context.Context, d time.Duration) (context.Conte
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.timeouts = append(c.timeouts, timeout{deadline: c.now.Add(d), cancel: cancel})
+	c.durations = append(c.durations, d)
 	return ctx, cancel
+}
+
+// Timeouts given out so far, as their durations.
+func (c *Clock) Timeouts() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.durations...)
 }
 
 // Advance the clock, ending the timeouts whose deadline it reaches.

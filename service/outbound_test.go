@@ -3,9 +3,11 @@ package service_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"hegel.dev/go/hegel"
 	"maragu.dev/glue/oteltest"
 	"maragu.dev/is"
 
@@ -695,4 +698,131 @@ func (d *failingDB) SaveTransition(ctx context.Context, id model.ID, status mode
 		return errors.New("oh no, maybe")
 	}
 	return nil
+}
+
+func TestMonitor_Tick_outboundRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("makes up to 3 attempts with backoff and jitter, within a minute, and is up if and only if one answers 2xx", func(t *testing.T) {
+		t.Parallel()
+
+		// Each attempt at /check answers as the script says: with a status code, with a 200 whose body is
+		// cut short, or by redirecting to /ok or /fail.
+		type attempt struct {
+			statusCode int
+			cut        bool
+			redirectTo string
+		}
+		var mu sync.Mutex
+		var script []attempt
+		var attempts int
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ok":
+				w.WriteHeader(http.StatusOK)
+				return
+			case "/fail":
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+
+			mu.Lock()
+			a := attempt{statusCode: http.StatusTeapot}
+			if attempts < len(script) {
+				a = script[attempts]
+			}
+			attempts++
+			mu.Unlock()
+
+			switch {
+			case a.cut:
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("cut"))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			case a.redirectTo != "":
+				http.Redirect(w, r, a.redirectTo, http.StatusFound)
+			default:
+				w.WriteHeader(a.statusCode)
+			}
+		})
+		deadMansSwitch := servicetest.NewCounter(t, http.StatusOK)
+		lettermint := servicetest.NewLettermint(t)
+
+		hegel.Test(t, func(ht *hegel.T) {
+			drawn := hegel.Draw(ht, hegel.Lists(hegel.OneOf(
+				hegel.Map(hegel.Integers(200, 599), func(code int) attempt { return attempt{statusCode: code} }),
+				hegel.Just(attempt{cut: true}),
+				hegel.Map(hegel.SampledFrom([]string{"/ok", "/fail"}), func(to string) attempt { return attempt{redirectTo: to} }),
+			)).MinSize(3).MaxSize(3))
+			mu.Lock()
+			script, attempts = drawn, 0
+			mu.Unlock()
+
+			clock := servicetest.NewClock()
+			m := service.NewMonitor(service.NewMonitorOptions{
+				Clock:             clock,
+				DB:                newMemBackend(),
+				DeadMansSwitchURL: deadMansSwitch.URL,
+				Log:               slog.New(slog.DiscardHandler),
+				Sender:            servicetest.NewSender(ht.T, lettermint),
+			})
+			is.NotError(ht, m.Prepare(ht.Context()))
+			c, err := m.AddOutboundCheck(ht.Context(), target.URL+"/check")
+			is.NotError(ht, err)
+
+			// The fake clock only ends timeouts when advanced, so a real one keeps a hanging call from hanging
+			// the test.
+			ctx, cancel := context.WithTimeout(ht.Context(), 10*time.Second)
+			defer cancel()
+			is.NotError(ht, m.Tick(ctx))
+			is.NotError(ht, ctx.Err(), "tick took too long")
+
+			// The expected result, from the script alone.
+			expectedAttempts, expectedStatus := 3, model.StatusDown
+			for i, a := range drawn {
+				if (a.statusCode >= 200 && a.statusCode <= 299) || a.redirectTo == "/ok" {
+					expectedAttempts, expectedStatus = i+1, model.StatusUp
+					break
+				}
+			}
+
+			mu.Lock()
+			got := attempts
+			mu.Unlock()
+			is.Equal(ht, expectedAttempts, got, "requests to the target")
+			is.Equal(ht, expectedStatus, getCheckOf(ht, m, c.ID).Status)
+
+			// Between attempts, it pauses half the backoff and a random part of the other half, and the backoff
+			// starts at a second and doubles.
+			sleeps := clock.Sleeps()
+			is.Equal(ht, expectedAttempts-1, len(sleeps), "pauses")
+			var total time.Duration
+			for i, d := range sleeps {
+				backoff := time.Second << i
+				is.True(ht, d >= backoff/2 && d <= backoff, "pause", i, "is", d)
+				total += d
+			}
+
+			// Every attempt, and the call of the dead man's switch, is bounded by 10 seconds, so the run is
+			// done well within the minute.
+			timeouts := clock.Timeouts()
+			is.Equal(ht, expectedAttempts+1, len(timeouts), "timeouts")
+			for _, d := range timeouts {
+				is.Equal(ht, 10*time.Second, d)
+			}
+			is.True(ht, total+time.Duration(expectedAttempts)*10*time.Second < time.Minute, "run takes at most", total)
+		}, hegel.WithTestCases(servicetest.PropertyCases(t, 100)))
+	})
+}
+
+func getCheckOf(t *hegel.T, m *service.Monitor, id model.ID) model.Check {
+	for _, c := range m.GetChecks() {
+		if c.ID == id {
+			return c
+		}
+	}
+	t.Fatal("no check with ID", id)
+	return model.Check{}
 }
