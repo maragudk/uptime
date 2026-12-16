@@ -13,7 +13,6 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"maragu.dev/errors"
 
@@ -52,6 +51,10 @@ var errAlertRejected = errors.New("alert rejected")
 // Saving and sending that fail are tried again on the next tick. So a crash can make an alert go out
 // twice, but once it's saved, never lose it. The database is written only for those changes and alerts,
 // and when check configuration changes.
+//
+// An alert that can never be sent is dropped, so it doesn't hold up the ones after it. The dead man's
+// switch isn't called from then on, until a later alert is sent, so whoever watches the dead man's switch
+// notices. That's in memory only, so a new monitor calls the dead man's switch again.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -59,6 +62,7 @@ type Monitor struct {
 	deadMansSwitchURL string
 	log               *slog.Logger
 	ready             atomic.Bool
+	rejected          atomic.Bool // since an alert was dropped, as it can never be sent, until one is sent
 	sender            alertSender
 	tracer            trace.Tracer
 
@@ -208,8 +212,9 @@ func (m *Monitor) Ready() bool {
 }
 
 // Tick runs everything that runs once a minute: it saves the changes and sends the alerts that are left
-// from before, then checks the inbound checks' deadlines, calls the dead man's switch, and runs every
-// outbound check. It returns when all of that is done. Ticks must not overlap.
+// from before, then checks the inbound checks' deadlines and runs every outbound check, and then calls the
+// dead man's switch, unless an alert was rejected since an alert was last sent. It returns when all of
+// that is done. Ticks must not overlap.
 //
 // If the database doesn't serve, the tick does nothing else, the monitor isn't ready anymore, and the
 // error is returned, since nothing can be saved, and another instance may have taken over.
@@ -231,10 +236,6 @@ func (m *Monitor) Tick(ctx context.Context) error {
 		m.checkInboundDeadlines(ctx)
 	})
 
-	wg.Go(func() {
-		m.callDeadMansSwitch(ctx)
-	})
-
 	for _, c := range m.getChecksOfKind(model.KindOutbound) {
 		wg.Go(func() {
 			m.runOutboundCheck(ctx, c)
@@ -242,6 +243,9 @@ func (m *Monitor) Tick(ctx context.Context) error {
 	}
 
 	wg.Wait()
+
+	// Called last, so it reflects every alert sent or rejected in this tick.
+	m.callDeadMansSwitch(ctx)
 	return nil
 }
 
@@ -331,8 +335,8 @@ func (m *Monitor) deliverLeftovers(ctx context.Context) {
 // deletes them once sent, oldest first. Saving stops at the first change that can't be saved, and sending at
 // the first alert that can't be sent, so everything happens in order. Changes recorded while sending are
 // saved too, but once an alert can't be sent, no other is sent until the next delivery. An alert that was
-// sent but couldn't be deleted isn't sent again, and an alert that can never be sent is dropped. It returns
-// whether every change was saved. Requires deliverMu to be held.
+// sent but couldn't be deleted isn't sent again, and an alert that can never be sent is dropped, see
+// [Monitor]. It returns whether every change was saved. Requires deliverMu to be held.
 func (m *Monitor) deliverLocked(ctx context.Context) bool {
 	sending := true
 	for {
@@ -399,8 +403,11 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 					m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
 					return false
 				}
-				m.log.Error("Alert rejected, dropping it", "alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
-				trace.SpanFromContext(ctx).SetStatus(codes.Error, "alert rejected")
+				m.log.Error("Alert rejected, dropping it and not calling the dead man's switch until an alert is sent",
+					"alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
+				m.rejected.Store(true)
+			} else {
+				m.rejected.Store(false)
 			}
 			a.sent = true
 		}

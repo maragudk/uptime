@@ -88,7 +88,9 @@ func TestMonitor_Tick(t *testing.T) {
 //   - once Lettermint takes alerts, every alert the monitor knows is saved reaches it, whether saving and
 //     deleting work or not;
 //   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
-//   - a step that changes nothing writes nothing to the database.
+//   - a step that changes nothing writes nothing to the database;
+//   - a tick calls the dead man's switch once, unless Lettermint rejected the alert it last answered in this
+//     instance, and nothing else calls it.
 //
 // At the end, once the database and Lettermint work, one tick delivers every saved alert, the database
 // agrees with the monitor, and a restart and another tick send nothing and write nothing.
@@ -557,6 +559,11 @@ type alertMachine struct {
 	instance        int
 	lettermintFails bool
 
+	// paused is true if Lettermint rejected the last alert it answered in this instance, so the monitor
+	// doesn't call the dead man's switch.
+	paused  bool
+	ticking bool // during a step that ticks
+
 	answered     int                     // emails answered by Lettermint processed so far, in this case or before
 	lastAnswered map[model.ID]int        // instance in which an alert last reached Lettermint
 	delivered    map[model.ID][]model.ID // per check, alert IDs in the order they first reached Lettermint
@@ -661,15 +668,32 @@ func (m *alertMachine) isSaved(c *modelCheck, tr *modelTransition) bool {
 // step must write nothing to the database. If delivers is true, the step saves and sends what's queued.
 func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()) {
 	before := m.backend.commits()
+	calls := len(m.deadMansSwitch.Requests())
 	run()
 	if after := m.backend.commits(); !writes && after != before {
 		tc.Errorf("expected no commits for a step that changes nothing, but got %v", after-before)
 	}
 	m.checkDeliveries(tc)
+	m.checkDeadMansSwitch(tc, len(m.deadMansSwitch.Requests())-calls)
 	m.checkStatuses(tc)
 	m.checkSaved(tc, delivers)
 	if delivers && !m.lettermintFails {
 		m.checkSent(tc)
+	}
+}
+
+// checkDeadMansSwitch calls of a step: one for a tick, unless Lettermint rejected the last alert it
+// answered, and none otherwise. A tick calls it last, so the alerts answered in the tick count too.
+func (m *alertMachine) checkDeadMansSwitch(tc hegel.TestCase, calls int) {
+	expected := 0
+	if m.ticking && !m.paused {
+		expected = 1
+	}
+	if m.ticking && m.paused {
+		tc.Event("a tick didn't call the dead man's switch, since an alert was rejected")
+	}
+	if calls != expected {
+		tc.Errorf("expected %v calls of the dead man's switch, but got %v (ticking: %v, alert rejected: %v)", expected, calls, m.ticking, m.paused)
 	}
 }
 
@@ -827,6 +851,8 @@ func (m *alertMachine) tick(tc hegel.TestCase) {
 		}
 	}
 
+	m.ticking = true
+	defer func() { m.ticking = false }()
 	m.step(tc, pending || changed, true, func() {
 		if err := m.monitor.Tick(context.Background()); err != nil {
 			tc.Errorf("error ticking: %v", err)
@@ -904,6 +930,7 @@ func (m *alertMachine) RuleRestart(tc hegel.TestCase) {
 func (m *alertMachine) restart(tc hegel.TestCase) {
 	m.spy.restart(m.backend.restart())
 	m.instance++
+	m.paused = false
 
 	now := m.clock.Now()
 	saved := m.spy.getSaved()
@@ -1029,6 +1056,10 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 		if e.Rejected {
 			tc.Event("an alert was rejected")
 		}
+		if m.paused && !e.Rejected {
+			tc.Event("an alert was sent after an alert was rejected")
+		}
+		m.paused = e.Rejected
 		if last, ok := m.lastAnswered[id]; ok {
 			tc.Event("an alert reached Lettermint again after a restart")
 			if last == m.instance {
@@ -1085,12 +1116,14 @@ func (m *alertMachine) settle(ht *hegel.T) {
 
 	answered := len(m.lettermint.Answered())
 	m.RuleRestart(ht)
+	m.ticking = true
 	m.step(ht, false, true, func() {
 		m.clock.Advance(time.Second)
 		if err := m.monitor.Tick(context.Background()); err != nil {
 			ht.Fatal(err)
 		}
 	})
+	m.ticking = false
 	if got := len(m.lettermint.Answered()); got != answered {
 		ht.Fatalf("expected no emails after a restart and a tick, but got %v", got-answered)
 	}
