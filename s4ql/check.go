@@ -89,8 +89,8 @@ func checkAffected(res sql.Result) error {
 
 // SaveTransition of the check with the given ID to the given status, and the alert about it, in one
 // transaction, so the alert is saved if and only if the transition is. Saving the same transition and
-// alert again changes nothing, also once the check is deleted.
-// Returns [model.ErrCheckNotFound] if there is no check with the ID, and the alert wasn't saved before.
+// alert again changes nothing, also once the check is deleted, as long as the alert isn't.
+// Returns [model.ErrCheckNotFound] if there is neither a check with the ID nor an alert with the alert's ID.
 func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error {
 	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {

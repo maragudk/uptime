@@ -151,8 +151,9 @@ func urlFromParts() hegel.Generator[urlParts] {
 			)),
 			path: hegel.Draw(tc, hegel.OneOf(
 				hegel.Just(""),
-				hegel.Map(hegel.Lists(hegel.SampledFrom([]string{"a", "B", "0", "-", ".", "_", "~", "/", "%20", "%C3%A6", "æ"})).MaxSize(10),
-					func(parts []string) string { return "/" + strings.Join(parts, "") }),
+				// A path doesn't start with "//", which would make what follows a host.
+				hegel.Map(hegel.Lists(hegel.SampledFrom([]string{"a", "B", "0", "-", ".", "_", "~", "/", "%20", "%C3%A6", "æ", "\xff"})).MaxSize(10),
+					func(parts []string) string { return "/" + strings.TrimLeft(strings.Join(parts, ""), "/") }),
 			)),
 			rest: hegel.Draw(tc, hegel.SampledFrom([]string{"", "?q=1", "#top", "?q=a&r=b#top"})),
 		}
@@ -163,11 +164,12 @@ func (p urlParts) String() string {
 	return p.scheme + p.separator + p.user + p.host + p.port + p.path + p.rest
 }
 
-// valid is true if the parts make an absolute http or https URL with a host name and without user info,
-// as outbound checks need.
+// valid is true if the parts make an absolute http or https URL in valid UTF-8, with a host name and
+// without user info, as outbound checks need.
 func (p urlParts) valid() bool {
 	scheme := strings.ToLower(p.scheme)
-	return (scheme == "http" || scheme == "https") && p.separator == "://" && p.user == "" && p.host != ""
+	return (scheme == "http" || scheme == "https") && p.separator == "://" && p.user == "" && p.host != "" &&
+		utf8.ValidString(p.path)
 }
 
 // validURL is true for an absolute http or https URL in valid UTF-8, with a host name and without user
@@ -345,6 +347,7 @@ func TestMonitor_checkRoundTrip(t *testing.T) {
 				p.scheme = hegel.Draw(ht, hegel.SampledFrom([]string{"http", "https", "HTTPS"}))
 				p.separator, p.user = "://", ""
 				p.host = hegel.Draw(ht, hegel.Domains().MaxLength(50))
+				p.path = strings.ToValidUTF8(p.path, "")
 				c, err = e.Monitor.AddOutboundCheck(ht.Context(), p.String())
 			} else {
 				name := hegel.Draw(ht, hegel.Text().ExcludeCategories([]string{"Cc", "Cs"}).MinSize(1).MaxSize(200))

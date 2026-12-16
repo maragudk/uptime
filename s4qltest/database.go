@@ -39,7 +39,7 @@ const (
 func NewDatabase(t testing.TB) *s4ql.Database {
 	t.Helper()
 
-	client := newClient()
+	client := sharedClient()
 	createBucket(t, client)
 
 	prefix := newPrefix(t)
@@ -87,7 +87,7 @@ func CountCommits(t testing.TB, db *s4ql.Database) int {
 	t.Helper()
 
 	var count int
-	p := s3.NewListObjectsV2Paginator(countClient(), &s3.ListObjectsV2Input{
+	p := s3.NewListObjectsV2Paginator(sharedClient(), &s3.ListObjectsV2Input{
 		Bucket: aws.String(bucket),
 		Prefix: aws.String(db.Prefix() + "/commits/"),
 	})
@@ -101,11 +101,9 @@ func CountCommits(t testing.TB, db *s4ql.Database) int {
 	return count
 }
 
-// countClient is the S3 client of [CountCommits], made once, so counting often doesn't open new
+// sharedClient for S3, made once, so tests that make many databases or count commits often don't open new
 // connections every time.
-var countClient = sync.OnceValue(func() *s3.Client {
-	return newClient()
-})
+var sharedClient = sync.OnceValue(newClient)
 
 func endpoint() string {
 	if endpoint := os.Getenv("AWS_ENDPOINT_URL"); endpoint != "" {

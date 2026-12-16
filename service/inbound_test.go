@@ -216,6 +216,13 @@ func TestMonitor_inboundDeadline(t *testing.T) {
 		lettermint := servicetest.NewLettermint(t)
 
 		hegel.Test(t, func(ht *hegel.T) {
+			// Each case's monitor has its own HTTP client, so closing the connections it leaves keeps many
+			// cases from using up the local ports.
+			defer func() {
+				deadMansSwitch.CloseClientConnections()
+				lettermint.CloseClientConnections()
+			}()
+
 			seconds := hegel.Draw(ht, hegel.Integers(int64(60), int64(365*24*60*60)))
 			interval := time.Duration(seconds) * time.Second
 			// Computed apart from the code under test: 1.1 seconds per second of interval.

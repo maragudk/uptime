@@ -278,42 +278,61 @@ func FuzzMCP(f *testing.F) {
 		// What the server gets, once the arguments are JSON, which has no invalid UTF-8
 		a, b = jsonRoundTrip(t, a), jsonRoundTrip(t, b)
 
+		// What the call should do: whether it's valid, and the name, URL, and interval of the check after it
+		expected := existing
+		valid := true
+		switch op % 4 {
+		case addOutbound, changeOutbound:
+			valid = validURL(a)
+			expected.Name, expected.URL = a, a
+		case addInbound, changeInbound:
+			if name := strings.TrimSpace(a); name != "" || op%4 == addInbound {
+				valid = validName(name)
+				expected.Name = name
+			}
+			if b != "" || op%4 == addInbound {
+				interval, err := time.ParseDuration(b)
+				valid = valid && err == nil && interval >= time.Minute && interval <= 365*24*time.Hour && interval%time.Second == 0
+				expected.Interval = interval.String()
+			}
+		}
+
 		res := callToolResult(t, session, name, args)
 
 		var after checks
 		callTool(t, session, "list_checks", nil, &after)
-		if res.IsError {
+		if !valid {
+			is.True(t, res.IsError, "expected a tool error for", name, a, b)
 			is.EqualSlice(t, before.Checks, after.Checks)
 			is.Equal(t, commits, s4qltest.CountCommits(t, db), "commits after a tool error")
 			return
 		}
+		if res.IsError {
+			t.Fatal("tool error for", name, a, b, ":", textOf(res))
+		}
 
 		var c check
-		b2, err := json.Marshal(res.StructuredContent)
+		out, err := json.Marshal(res.StructuredContent)
 		is.NotError(t, err)
-		is.NotError(t, json.Unmarshal(b2, &c))
-		is.True(t, slices.Contains(after.Checks, c), "expected list_checks to have", c)
+		is.NotError(t, json.Unmarshal(out, &c))
+		is.Equal(t, expected.Name, c.Name)
+		is.Equal(t, expected.URL, c.URL)
+		is.Equal(t, expected.Interval, c.Interval)
 
+		// list_checks lists the check as the tool returned it, and the others as they were
+		expectedList := slices.Clone(before.Checks)
 		switch op % 4 {
-		case addOutbound, changeOutbound:
-			is.True(t, validURL(a), "accepted the invalid URL", a)
-			is.Equal(t, a, c.URL)
-			is.Equal(t, a, c.Name)
-		case addInbound, changeInbound:
-			expectedName, expectedInterval := strings.TrimSpace(a), b
-			if expectedName == "" && op%4 == changeInbound {
-				expectedName = existing.Name
-			}
-			if expectedInterval == "" && op%4 == changeInbound {
-				expectedInterval = existing.Interval
-			}
-			is.True(t, validName(expectedName), "accepted the invalid name", expectedName)
-			interval, err := time.ParseDuration(expectedInterval)
-			is.NotError(t, err)
-			is.True(t, interval >= time.Minute && interval <= 365*24*time.Hour && interval%time.Second == 0, "accepted the invalid interval", expectedInterval)
-			is.Equal(t, expectedName, c.Name)
-			is.Equal(t, interval.String(), c.Interval)
+		case addOutbound, addInbound:
+			expectedList = append(expectedList, c)
+		case changeOutbound, changeInbound:
+			is.Equal(t, existing.ID, c.ID)
+			expectedList[slices.IndexFunc(expectedList, func(x check) bool { return x.ID == c.ID })] = c
 		}
+		// Checks created at the same time are listed in no particular order
+		byID := func(x, y check) int { return strings.Compare(x.ID, y.ID) }
+		slices.SortFunc(expectedList, byID)
+		slices.SortFunc(after.Checks, byID)
+		is.EqualSlice(t, expectedList, after.Checks)
 
 		// Put things back as they were
 		switch op % 4 {

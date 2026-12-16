@@ -248,7 +248,7 @@ type Lettermint struct {
 	rejecting string
 }
 
-// Email accepted by the fake [Lettermint].
+// Email answered by the fake [Lettermint], which accepted or rejected it.
 type Email struct {
 	From           string
 	To             []string

@@ -109,8 +109,10 @@ func TestInbound_spans(t *testing.T) {
 }
 
 // FuzzInbound sends any request to the server, which has an inbound and an outbound check, and expects
-// no 5xx status, no writes, and no change to the checks. Only a POST to the inbound check's own URL gets
-// a 200.
+// no 5xx status. A POST to the inbound check's URL gets a 200, and nothing else under /inbound/ does.
+// Nothing but MCP requests writes to the database or changes the checks.
+//
+// In targets, {inbound} and {outbound} stand for the checks' IDs, which differ in every process.
 func FuzzInbound(f *testing.F) {
 	m, db := newFuzzMonitor(f)
 	inbound, err := m.AddInboundCheck(f.Context(), "Backup", time.Hour)
@@ -120,26 +122,28 @@ func FuzzInbound(f *testing.F) {
 	h := apphttp.NewServer(apphttp.NewServerOptions{Monitor: m}).Handler()
 	checks := m.GetChecks()
 	commits := s4qltest.CountCommits(f, db)
+	ids := strings.NewReplacer("{inbound}", string(inbound.ID), "{outbound}", string(outbound.ID))
 
 	for _, seed := range []struct{ method, target string }{
-		{"POST", "/inbound/" + string(inbound.ID)},
-		{"POST", "/inbound/" + string(outbound.ID)},
-		{"GET", "/inbound/" + string(inbound.ID)},
+		{"POST", "/inbound/{inbound}"},
+		{"POST", "/inbound/{outbound}"},
+		{"GET", "/inbound/{inbound}"},
 		{"POST", "/inbound/c_nope"},
 		{"POST", "/inbound/"},
-		{"POST", "/inbound/" + string(inbound.ID) + "/"},
-		{"POST", "/inbound/../inbound/" + string(inbound.ID)},
+		{"POST", "/inbound/{inbound}/"},
+		{"POST", "/inbound/../inbound/{inbound}"},
 		{"POST", "/inbound/%00"},
 		{"POST", "/inbound/" + strings.Repeat("c", 10000)},
 		{"PUT", "/"},
 		{"DELETE", "/mcp"},
-		{"POST", "http://example.com/inbound/" + string(inbound.ID)},
+		{"POST", "http://example.com/inbound/{inbound}"},
 		{"OPTIONS", "*"},
 	} {
 		f.Add(seed.method, seed.target, []byte("hi"))
 	}
 
 	f.Fuzz(func(t *testing.T, method, target string, body []byte) {
+		target = ids.Replace(target)
 		raw := method + " " + target + " HTTP/1.1\r\nHost: uptime.example.com\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + string(body)
 		req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
 		if err != nil {
@@ -154,9 +158,15 @@ func FuzzInbound(f *testing.F) {
 		h.ServeHTTP(w, req)
 
 		is.True(t, w.Code < 500, "got status", w.Code, "for", raw)
-		if w.Code == http.StatusOK && strings.HasPrefix(req.URL.Path, "/inbound/") {
-			is.Equal(t, http.MethodPost, req.Method)
-			is.Equal(t, "/inbound/"+string(inbound.ID), req.URL.Path)
+		toInbound := req.Method == http.MethodPost && req.URL.Path == "/inbound/"+string(inbound.ID)
+		if toInbound {
+			is.Equal(t, http.StatusOK, w.Code, "status for", raw)
+		}
+		if strings.HasPrefix(req.URL.Path, "/inbound/") && !toInbound {
+			is.True(t, w.Code != http.StatusOK, "got 200 for", raw)
+		}
+		if strings.HasPrefix(req.URL.Path, "/mcp") {
+			return
 		}
 		is.Equal(t, commits, s4qltest.CountCommits(t, db), "commits after", raw)
 		is.EqualSlice(t, checks, m.GetChecks())

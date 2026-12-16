@@ -115,7 +115,7 @@ func TestMonitor_alerts(t *testing.T) {
 	})
 }
 
-// database the monitor runs on, as the service package expects it.
+// database the monitor runs on.
 type database interface {
 	Ping(ctx context.Context) error
 	Serving(ctx context.Context) error
@@ -165,7 +165,7 @@ func (b *s4qlBackend) close() {
 }
 
 // memBackend is an in-memory database, which counts a commit for every statement or transaction that
-// changes something, like s4ql does.
+// changes something.
 type memBackend struct {
 	mu        sync.Mutex
 	checks    map[model.ID]model.Check
@@ -302,6 +302,7 @@ type spyDB struct {
 	saved     []model.Alert     // in the order they were first saved
 	savedIDs  map[model.ID]bool // of saved
 	deletedIn map[model.ID]int  // instance in which an alert was first deleted
+	known     map[model.ID]bool // saved alerts the monitor knows are saved: it was told so, or restarted since
 }
 
 func (s *spyDB) setMode(mode dbMode) {
@@ -329,11 +330,26 @@ func (s *spyDB) deletedInstance(id model.ID) (int, bool) {
 	return i, ok
 }
 
+func (s *spyDB) getKnown() []model.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []model.ID
+	for _, a := range s.saved {
+		if s.known[a.ID] {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
 func (s *spyDB) restart(db database) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.db = db
 	s.instance++
+	for _, a := range s.saved {
+		s.known[a.ID] = true
+	}
 }
 
 func (s *spyDB) inner() database {
@@ -386,6 +402,10 @@ func (s *spyDB) SaveTransition(ctx context.Context, id model.ID, status model.St
 	if mode == dbOutcomeUnknown {
 		return errors.New("oh no, saving maybe failed")
 	}
+
+	s.mu.Lock()
+	s.known[alert.ID] = true
+	s.mu.Unlock()
 	return nil
 }
 
@@ -422,8 +442,8 @@ const (
 )
 
 // targets of outbound checks, one per path, each answering as its mode says. There's a server for each
-// of the at most three outbound checks, so that no server gets more than one call at a time. More would
-// make the client close connections it can't keep idle, and many cases would use up the local ports.
+// of the at most three outbound checks, so that no server gets more than one call at a time, which keeps
+// many cases from using up the local ports.
 type targets struct {
 	servers [3]*httptest.Server
 	mu      sync.Mutex
@@ -530,9 +550,10 @@ type alertMachine struct {
 	targets        *targets
 	monitor        *service.Monitor
 
-	checks   []*modelCheck
-	nextPath int
-	instance int
+	checks          []*modelCheck
+	nextPath        int
+	instance        int
+	lettermintFails bool
 
 	answered     int                     // emails answered by Lettermint processed so far, in this case or before
 	lastAnswered map[model.ID]int        // instance in which an alert last reached Lettermint
@@ -547,7 +568,7 @@ func runAlertMachine(ht *hegel.T, env *alertEnv, b backend) {
 	m := &alertMachine{
 		t:              ht.T,
 		backend:        b,
-		spy:            &spyDB{db: b.db(), mode: dbHealthy, savedIDs: map[model.ID]bool{}, deletedIn: map[model.ID]int{}},
+		spy:            &spyDB{db: b.db(), mode: dbHealthy, savedIDs: map[model.ID]bool{}, deletedIn: map[model.ID]int{}, known: map[model.ID]bool{}},
 		clock:          servicetest.NewClock(),
 		lettermint:     env.lettermint,
 		deadMansSwitch: env.deadMansSwitch,
@@ -609,9 +630,7 @@ func (m *alertMachine) change(c *modelCheck, status model.Status, since time.Tim
 // pending is true if the model has changes that may not be saved, or saved alerts that may not be
 // deleted, which a tick tries again.
 func (m *alertMachine) pending() bool {
-	saved := map[model.ID]bool{}
 	for _, a := range m.spy.getSaved() {
-		saved[a.ID] = true
 		if _, ok := m.spy.deletedInstance(a.ID); !ok {
 			return true
 		}
@@ -647,6 +666,19 @@ func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()
 	m.checkDeliveries(tc)
 	m.checkStatuses(tc)
 	m.checkSaved(tc, delivers)
+	if delivers && !m.lettermintFails {
+		m.checkSent(tc)
+	}
+}
+
+// checkSent alerts: every alert the monitor knows is saved has reached Lettermint, whether saving other
+// changes works or not.
+func (m *alertMachine) checkSent(tc hegel.TestCase) {
+	for _, id := range m.spy.getKnown() {
+		if _, ok := m.lastAnswered[id]; !ok {
+			tc.Errorf("alert %v is saved and Lettermint takes alerts, but it didn't reach Lettermint", id)
+		}
+	}
 }
 
 func (m *alertMachine) RuleAddOutboundCheck(tc hegel.TestCase) {
@@ -844,13 +876,16 @@ func (m *alertMachine) RuleSetDatabaseMode(tc hegel.TestCase) {
 func (m *alertMachine) RuleSetLettermintMode(tc hegel.TestCase) {
 	switch hegel.Draw(tc, hegel.SampledFrom([]string{"accept", "fail", "reject"})) {
 	case "accept":
+		m.lettermintFails = false
 		m.lettermint.SetFailing(false)
 		m.lettermint.SetRejecting("")
 	case "fail":
+		m.lettermintFails = true
 		m.lettermint.SetFailing(true)
 	case "reject":
 		c := m.pick(tc, "")
 		prefix := hegel.Draw(tc, hegel.SampledFrom([]string{"Down: ", "Up: "}))
+		m.lettermintFails = false
 		m.lettermint.SetFailing(false)
 		m.lettermint.SetRejecting(prefix + c.Name)
 	}
