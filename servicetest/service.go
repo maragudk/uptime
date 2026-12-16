@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -70,6 +72,22 @@ func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lette
 		Log:               NewLogger(t),
 		Sender:            NewSender(t, lettermint),
 	})
+}
+
+// PropertyCases to run in a property-based test whose default is n: n times the whole number in the
+// environment variable PBT_FACTOR, if it's set, for longer runs.
+func PropertyCases(t *testing.T, n int) int {
+	t.Helper()
+
+	v := os.Getenv("PBT_FACTOR")
+	if v == "" {
+		return n
+	}
+	factor, err := strconv.Atoi(v)
+	if err != nil || factor < 1 {
+		t.Fatal("PBT_FACTOR must be a whole number of at least 1, but is", v)
+	}
+	return n * factor
 }
 
 // NewLogger which logs through the given test.
@@ -210,12 +228,13 @@ func (c *Counter) SetStatusCode(statusCode int) {
 	c.statusCode = statusCode
 }
 
-// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts.
+// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, and those it
+// rejects.
 type Lettermint struct {
 	*httptest.Server
 	mu        sync.Mutex
+	answered  []Email
 	attempts  int
-	emails    []Email
 	failing   bool
 	rejecting string
 }
@@ -227,6 +246,9 @@ type Email struct {
 	Subject        string
 	Text           string
 	IdempotencyKey string
+
+	// Rejected is true for an email the fake answered with 422 Unprocessable Entity.
+	Rejected bool
 }
 
 // NewLettermint fake. It's closed when the test ends.
@@ -256,12 +278,15 @@ func NewLettermint(t *testing.T) *Lettermint {
 			return
 		}
 
+		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
+
 		if l.rejecting != "" && e.Subject == l.rejecting {
+			e.Rejected = true
+			l.answered = append(l.answered, e)
 			http.Error(w, `{"message":"The subject is invalid.","errors":{"subject":["The subject is invalid."]}}`, http.StatusUnprocessableEntity)
 			return
 		}
-		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
-		l.emails = append(l.emails, e)
+		l.answered = append(l.answered, e)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -275,7 +300,21 @@ func NewLettermint(t *testing.T) *Lettermint {
 func (l *Lettermint) Emails() []Email {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]Email(nil), l.emails...)
+
+	var emails []Email
+	for _, e := range l.answered {
+		if !e.Rejected {
+			emails = append(emails, e)
+		}
+	}
+	return emails
+}
+
+// Answered emails so far, accepted or rejected, in the order they arrived.
+func (l *Lettermint) Answered() []Email {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Email(nil), l.answered...)
 }
 
 // Attempts to send an email so far, accepted or not.

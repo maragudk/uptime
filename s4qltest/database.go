@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ const (
 func NewDatabase(t *testing.T) *s4ql.Database {
 	t.Helper()
 
-	client := newClient(t)
+	client := newClient()
 	createBucket(t, client)
 
 	prefix := newPrefix(t)
@@ -85,9 +86,8 @@ func NewSpare(t *testing.T, db *s4ql.Database) *s4ql.Database {
 func CountCommits(t *testing.T, db *s4ql.Database) int {
 	t.Helper()
 
-	client := newClient(t)
 	var count int
-	p := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
+	p := s3.NewListObjectsV2Paginator(countClient(), &s3.ListObjectsV2Input{
 		Bucket: aws.String(bucket),
 		Prefix: aws.String(db.Prefix() + "/commits/"),
 	})
@@ -101,6 +101,12 @@ func CountCommits(t *testing.T, db *s4ql.Database) int {
 	return count
 }
 
+// countClient is the S3 client of [CountCommits], made once, so counting often doesn't open new
+// connections every time.
+var countClient = sync.OnceValue(func() *s3.Client {
+	return newClient()
+})
+
 func endpoint() string {
 	if endpoint := os.Getenv("AWS_ENDPOINT_URL"); endpoint != "" {
 		return endpoint
@@ -108,9 +114,7 @@ func endpoint() string {
 	return "http://localhost:7072"
 }
 
-func newClient(t *testing.T) *s3.Client {
-	t.Helper()
-
+func newClient() *s3.Client {
 	return s3.New(s3.Options{
 		BaseEndpoint: aws.String(endpoint()),
 		Credentials:  credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, ""),
