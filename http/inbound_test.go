@@ -1,8 +1,14 @@
 package http_test
 
 import (
+	"bufio"
+	"context"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +18,11 @@ import (
 	"maragu.dev/glue/oteltest"
 	"maragu.dev/is"
 
+	apphttp "app/http"
 	"app/model"
+	"app/s4ql"
+	"app/s4qltest"
+	"app/service"
 	"app/servicetest"
 )
 
@@ -96,4 +106,76 @@ func TestInbound_spans(t *testing.T) {
 
 		is.Equal(t, 1, len(spans[1].Links()))
 	})
+}
+
+// FuzzInbound sends any request to the server, which has an inbound and an outbound check, and expects
+// no 5xx status, no writes, and no change to the checks. Only a POST to the inbound check's own URL gets
+// a 200.
+func FuzzInbound(f *testing.F) {
+	m, db := newFuzzMonitor(f)
+	inbound, err := m.AddInboundCheck(f.Context(), "Backup", time.Hour)
+	is.NotError(f, err)
+	outbound, err := m.AddOutboundCheck(f.Context(), "https://example.com")
+	is.NotError(f, err)
+	h := apphttp.NewServer(apphttp.NewServerOptions{Monitor: m}).Handler()
+	checks := m.GetChecks()
+	commits := s4qltest.CountCommits(f, db)
+
+	for _, seed := range []struct{ method, target string }{
+		{"POST", "/inbound/" + string(inbound.ID)},
+		{"POST", "/inbound/" + string(outbound.ID)},
+		{"GET", "/inbound/" + string(inbound.ID)},
+		{"POST", "/inbound/c_nope"},
+		{"POST", "/inbound/"},
+		{"POST", "/inbound/" + string(inbound.ID) + "/"},
+		{"POST", "/inbound/../inbound/" + string(inbound.ID)},
+		{"POST", "/inbound/%00"},
+		{"POST", "/inbound/" + strings.Repeat("c", 10000)},
+		{"PUT", "/"},
+		{"DELETE", "/mcp"},
+		{"POST", "http://example.com/inbound/" + string(inbound.ID)},
+		{"OPTIONS", "*"},
+	} {
+		f.Add(seed.method, seed.target, []byte("hi"))
+	}
+
+	f.Fuzz(func(t *testing.T, method, target string, body []byte) {
+		raw := method + " " + target + " HTTP/1.1\r\nHost: uptime.example.com\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + string(body)
+		req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+		if err != nil {
+			// Not a request that could reach the server
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req = req.WithContext(ctx)
+		w := httptest.NewRecorder()
+
+		h.ServeHTTP(w, req)
+
+		is.True(t, w.Code < 500, "got status", w.Code, "for", raw)
+		if w.Code == http.StatusOK && strings.HasPrefix(req.URL.Path, "/inbound/") {
+			is.Equal(t, http.MethodPost, req.Method)
+			is.Equal(t, "/inbound/"+string(inbound.ID), req.URL.Path)
+		}
+		is.Equal(t, commits, s4qltest.CountCommits(t, db), "commits after", raw)
+		is.EqualSlice(t, checks, m.GetChecks())
+	})
+}
+
+// newFuzzMonitor for a fuzz test, prepared, on a new database. Its log is discarded, since a fuzz test
+// can't log through the [testing.F] while fuzzing.
+func newFuzzMonitor(f *testing.F) (*service.Monitor, *s4ql.Database) {
+	f.Helper()
+
+	db := s4qltest.NewDatabase(f)
+	m := service.NewMonitor(service.NewMonitorOptions{
+		Clock:             servicetest.NewClock(),
+		DB:                db,
+		DeadMansSwitchURL: servicetest.NewCounter(f, http.StatusOK).URL,
+		Log:               slog.New(slog.DiscardHandler),
+		Sender:            servicetest.NewSender(f, servicetest.NewLettermint(f)),
+	})
+	is.NotError(f, m.Prepare(f.Context()))
+	return m, db
 }

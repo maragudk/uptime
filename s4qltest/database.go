@@ -36,7 +36,7 @@ const (
 
 // NewDatabase for testing, connected, holding the lease, and migrated.
 // It's closed when the test ends.
-func NewDatabase(t *testing.T) *s4ql.Database {
+func NewDatabase(t testing.TB) *s4ql.Database {
 	t.Helper()
 
 	client := newClient()
@@ -59,7 +59,7 @@ func NewDatabase(t *testing.T) *s4ql.Database {
 // Restart the given database: close it, releasing the lease, and open a new instance of the same
 // database with an empty cache, which holds the lease when this returns.
 // The new instance isn't migrated, so it's as an instance on startup.
-func Restart(t *testing.T, db *s4ql.Database) *s4ql.Database {
+func Restart(t testing.TB, db *s4ql.Database) *s4ql.Database {
 	t.Helper()
 
 	if err := db.Close(); err != nil {
@@ -74,7 +74,7 @@ func Restart(t *testing.T, db *s4ql.Database) *s4ql.Database {
 
 // NewSpare instance of the given database, connected but not waiting for the lease.
 // While the given database holds the lease, the spare doesn't serve.
-func NewSpare(t *testing.T, db *s4ql.Database) *s4ql.Database {
+func NewSpare(t testing.TB, db *s4ql.Database) *s4ql.Database {
 	t.Helper()
 
 	spare := newDatabase(t, db.Prefix())
@@ -83,7 +83,7 @@ func NewSpare(t *testing.T, db *s4ql.Database) *s4ql.Database {
 }
 
 // CountCommits of the given database: the objects s4ql keeps under the commits/ key prefix, one per commit.
-func CountCommits(t *testing.T, db *s4ql.Database) int {
+func CountCommits(t testing.TB, db *s4ql.Database) int {
 	t.Helper()
 
 	var count int
@@ -123,7 +123,7 @@ func newClient() *s3.Client {
 	})
 }
 
-func createBucket(t *testing.T, client *s3.Client) {
+func createBucket(t testing.TB, client *s3.Client) {
 	t.Helper()
 
 	_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(bucket)})
@@ -135,7 +135,7 @@ func createBucket(t *testing.T, client *s3.Client) {
 }
 
 // newPrefix for a test, from its name and random characters, so tests and runs don't share one.
-func newPrefix(t *testing.T) string {
+func newPrefix(t testing.TB) string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	name := strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(t.Name(), "_"), "_")
@@ -145,7 +145,7 @@ func newPrefix(t *testing.T) string {
 	return "test/" + name + "-" + time.Now().UTC().Format("20060102T150405") + "-" + hex.EncodeToString(b)
 }
 
-func newDatabase(t *testing.T, prefix string) *s4ql.Database {
+func newDatabase(t testing.TB, prefix string) *s4ql.Database {
 	t.Helper()
 
 	return s4ql.NewDatabase(s4ql.NewDatabaseOptions{
@@ -162,7 +162,7 @@ func newDatabase(t *testing.T, prefix string) *s4ql.Database {
 	})
 }
 
-func connect(t *testing.T, db *s4ql.Database) {
+func connect(t testing.TB, db *s4ql.Database) {
 	t.Helper()
 
 	if err := db.Connect(t.Context()); err != nil {
@@ -173,7 +173,7 @@ func connect(t *testing.T, db *s4ql.Database) {
 	})
 }
 
-func ping(t *testing.T, db *s4ql.Database) {
+func ping(t testing.TB, db *s4ql.Database) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -183,7 +183,7 @@ func ping(t *testing.T, db *s4ql.Database) {
 	}
 }
 
-func deletePrefix(t *testing.T, client *s3.Client, prefix string) {
+func deletePrefix(t testing.TB, client *s3.Client, prefix string) {
 	t.Helper()
 
 	ctx := context.WithoutCancel(t.Context())

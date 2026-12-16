@@ -2,13 +2,19 @@ package http_test
 
 import (
 	"encoding/json"
+	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"maragu.dev/is"
 
+	apphttp "app/http"
+	"app/s4qltest"
 	"app/servicetest"
 )
 
@@ -28,7 +34,7 @@ type checks struct {
 }
 
 // newMCPSession connected to the MCP server of the given base URL.
-func newMCPSession(t *testing.T, baseURL string) *mcp.ClientSession {
+func newMCPSession(t testing.TB, baseURL string) *mcp.ClientSession {
 	t.Helper()
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
@@ -41,7 +47,7 @@ func newMCPSession(t *testing.T, baseURL string) *mcp.ClientSession {
 }
 
 // callTool and unmarshal its structured output into out, failing the test on a tool error.
-func callTool(t *testing.T, session *mcp.ClientSession, name string, args map[string]any, out any) {
+func callTool(t testing.TB, session *mcp.ClientSession, name string, args map[string]any, out any) {
 	t.Helper()
 
 	res := callToolResult(t, session, name, args)
@@ -54,7 +60,7 @@ func callTool(t *testing.T, session *mcp.ClientSession, name string, args map[st
 	is.NotError(t, json.Unmarshal(b, out))
 }
 
-func callToolResult(t *testing.T, session *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
+func callToolResult(t testing.TB, session *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
 	t.Helper()
 
 	res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
@@ -201,4 +207,144 @@ func TestMCP(t *testing.T) {
 
 		is.Equal(t, 0, len(e.Monitor.GetChecks()))
 	})
+}
+
+// FuzzMCP calls a tool that adds or changes a check with any arguments, and expects either a tool error
+// that changes nothing, or a check with exactly the valid values asked for, which list_checks lists the same.
+func FuzzMCP(f *testing.F) {
+	m, db := newFuzzMonitor(f)
+	s := httptest.NewServer(apphttp.NewServer(apphttp.NewServerOptions{Monitor: m}).Handler())
+	f.Cleanup(s.Close)
+	session := newMCPSession(f, s.URL)
+
+	var inbound, outbound check
+	callTool(f, session, "add_inbound_check", map[string]any{"name": "Backup", "interval": "1h"}, &inbound)
+	callTool(f, session, "add_outbound_check", map[string]any{"url": "https://example.com"}, &outbound)
+
+	const (
+		addOutbound = iota
+		changeOutbound
+		addInbound
+		changeInbound
+	)
+	for _, seed := range []struct {
+		op   uint8
+		a, b string
+	}{
+		{addOutbound, "https://example.org/health?x=1", ""},
+		{addOutbound, "http://:80", ""},
+		{addOutbound, "ftp://example.com", ""},
+		{addOutbound, "https://me@example.com", ""},
+		{addOutbound, "https://exa\x80mple.com", ""},
+		{changeOutbound, "http://localhost:8080", ""},
+		{changeOutbound, "", ""},
+		{addInbound, "Nightly backup", "24h"},
+		{addInbound, " Backup ", "1m"},
+		{addInbound, "Backup", "59.999999999s"},
+		{addInbound, "Backup", "8760h"},
+		{addInbound, "Backup", "8760h0m1s"},
+		{addInbound, "Backup", "9223372036854775807ns"},
+		{addInbound, "Backup", "-1h"},
+		{addInbound, "Back\x00up", "1h"},
+		{addInbound, "Back\u0085up", "1h"},
+		{addInbound, "\xff", "1h"},
+		{addInbound, "", "1h"},
+		{changeInbound, "", ""},
+		{changeInbound, "Renamed", "0"},
+		{changeInbound, "", "90s"},
+		{changeInbound, "\t", "1h0m0.5s"},
+	} {
+		f.Add(seed.op, seed.a, seed.b)
+	}
+
+	f.Fuzz(func(t *testing.T, op uint8, a, b string) {
+		var before checks
+		callTool(t, session, "list_checks", nil, &before)
+		commits := s4qltest.CountCommits(t, db)
+
+		var name string
+		var args map[string]any
+		existing := check{}
+		switch op % 4 {
+		case addOutbound:
+			name, args = "add_outbound_check", map[string]any{"url": a}
+		case changeOutbound:
+			name, args, existing = "change_outbound_check", map[string]any{"id": outbound.ID, "url": a}, outbound
+		case addInbound:
+			name, args = "add_inbound_check", map[string]any{"name": a, "interval": b}
+		case changeInbound:
+			name, args, existing = "change_inbound_check", map[string]any{"id": inbound.ID, "name": a, "interval": b}, inbound
+		}
+		// What the server gets, once the arguments are JSON, which has no invalid UTF-8
+		a, b = jsonRoundTrip(t, a), jsonRoundTrip(t, b)
+
+		res := callToolResult(t, session, name, args)
+
+		var after checks
+		callTool(t, session, "list_checks", nil, &after)
+		if res.IsError {
+			is.EqualSlice(t, before.Checks, after.Checks)
+			is.Equal(t, commits, s4qltest.CountCommits(t, db), "commits after a tool error")
+			return
+		}
+
+		var c check
+		b2, err := json.Marshal(res.StructuredContent)
+		is.NotError(t, err)
+		is.NotError(t, json.Unmarshal(b2, &c))
+		is.True(t, slices.Contains(after.Checks, c), "expected list_checks to have", c)
+
+		switch op % 4 {
+		case addOutbound, changeOutbound:
+			is.True(t, validURL(a), "accepted the invalid URL", a)
+			is.Equal(t, a, c.URL)
+			is.Equal(t, a, c.Name)
+		case addInbound, changeInbound:
+			expectedName, expectedInterval := strings.TrimSpace(a), b
+			if expectedName == "" && op%4 == changeInbound {
+				expectedName = existing.Name
+			}
+			if expectedInterval == "" && op%4 == changeInbound {
+				expectedInterval = existing.Interval
+			}
+			is.True(t, validName(expectedName), "accepted the invalid name", expectedName)
+			interval, err := time.ParseDuration(expectedInterval)
+			is.NotError(t, err)
+			is.True(t, interval >= time.Minute && interval <= 365*24*time.Hour && interval%time.Second == 0, "accepted the invalid interval", expectedInterval)
+			is.Equal(t, expectedName, c.Name)
+			is.Equal(t, interval.String(), c.Interval)
+		}
+
+		// Put things back as they were
+		switch op % 4 {
+		case addOutbound, addInbound:
+			callTool(t, session, "remove_check", map[string]any{"id": c.ID}, &struct{}{})
+		case changeOutbound:
+			callTool(t, session, "change_outbound_check", map[string]any{"id": outbound.ID, "url": outbound.URL}, &outbound)
+		case changeInbound:
+			callTool(t, session, "change_inbound_check", map[string]any{"id": inbound.ID, "name": inbound.Name, "interval": inbound.Interval}, &inbound)
+		}
+	})
+}
+
+// jsonRoundTrip of a string, which replaces invalid UTF-8 like JSON does.
+func jsonRoundTrip(t *testing.T, s string) string {
+	t.Helper()
+
+	b, err := json.Marshal(s)
+	is.NotError(t, err)
+	is.NotError(t, json.Unmarshal(b, &s))
+	return s
+}
+
+// validURL is true for an absolute http or https URL with a host name and without user info.
+func validURL(u string) bool {
+	parsed, err := url.Parse(u)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" && parsed.User == nil
+}
+
+// validName is true for a name without leading or trailing whitespace, which isn't empty and has no
+// control characters.
+func validName(name string) bool {
+	return name != "" && name == strings.TrimSpace(name) && !strings.ContainsFunc(name, unicode.IsControl)
 }

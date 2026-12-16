@@ -29,7 +29,7 @@ type Env struct {
 }
 
 // NewEnv for testing.
-func NewEnv(t *testing.T) *Env {
+func NewEnv(t testing.TB) *Env {
 	t.Helper()
 
 	e := &Env{
@@ -44,14 +44,14 @@ func NewEnv(t *testing.T) *Env {
 
 // Restart the monitor: close its database instance, and prepare a new monitor on a new instance of the
 // same database. The clock, the fake Lettermint, and the fake dead man's switch stay.
-func (e *Env) Restart(t *testing.T) {
+func (e *Env) Restart(t testing.TB) {
 	t.Helper()
 
 	e.DB = s4qltest.Restart(t, e.DB)
 	e.Monitor = e.newMonitor(t)
 }
 
-func (e *Env) newMonitor(t *testing.T) *service.Monitor {
+func (e *Env) newMonitor(t testing.TB) *service.Monitor {
 	t.Helper()
 
 	m := NewMonitor(t, e.DB, e.Clock, e.Lettermint, e.DeadMansSwitch.URL)
@@ -62,7 +62,7 @@ func (e *Env) newMonitor(t *testing.T) *service.Monitor {
 }
 
 // NewMonitor for testing, with a logger of its own, which isn't prepared.
-func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
+func NewMonitor(t testing.TB, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
 	t.Helper()
 
 	return service.NewMonitor(service.NewMonitorOptions{
@@ -76,7 +76,7 @@ func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lette
 
 // PropertyCases to run in a property-based test whose default is n: n times the whole number in the
 // environment variable PBT_FACTOR, if it's set, for longer runs.
-func PropertyCases(t *testing.T, n int) int {
+func PropertyCases(t testing.TB, n int) int {
 	t.Helper()
 
 	v := os.Getenv("PBT_FACTOR")
@@ -91,12 +91,12 @@ func PropertyCases(t *testing.T, n int) int {
 }
 
 // NewLogger which logs through the given test.
-func NewLogger(t *testing.T) *slog.Logger {
+func NewLogger(t testing.TB) *slog.Logger {
 	return slog.New(slog.NewTextHandler(&testWriter{t: t}, nil))
 }
 
 // NewSender of alerts to the given fake Lettermint.
-func NewSender(t *testing.T, lettermint *Lettermint) *service.Lettermint {
+func NewSender(t testing.TB, lettermint *Lettermint) *service.Lettermint {
 	t.Helper()
 
 	sender, err := service.NewLettermint(service.NewLettermintOptions{
@@ -114,7 +114,7 @@ func NewSender(t *testing.T, lettermint *Lettermint) *service.Lettermint {
 // testWriter logs through the test it belongs to, so the monitor says what it did under the test that
 // ran it and stays quiet unless that test fails.
 type testWriter struct {
-	t *testing.T
+	t testing.TB
 }
 
 func (t *testWriter) Write(p []byte) (n int, err error) {
@@ -208,7 +208,7 @@ type Counter struct {
 }
 
 // NewCounter answering with the given status code. It's closed when the test ends.
-func NewCounter(t *testing.T, statusCode int) *Counter {
+func NewCounter(t testing.TB, statusCode int) *Counter {
 	t.Helper()
 
 	c := &Counter{statusCode: statusCode}
@@ -261,7 +261,7 @@ type Email struct {
 }
 
 // NewLettermint fake. It's closed when the test ends.
-func NewLettermint(t *testing.T) *Lettermint {
+func NewLettermint(t testing.TB) *Lettermint {
 	t.Helper()
 
 	l := &Lettermint{}

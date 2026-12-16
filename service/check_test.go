@@ -193,6 +193,7 @@ func names() hegel.Generator[string] {
 	return hegel.OneOf(
 		hegel.Text().MaxSize(30),
 		hegel.Text().Alphabet(" \t\nab\x00\x7f\u0085\u00a0\u2028\u200b").MaxSize(10),
+		hegel.Map(hegel.Integers(0, 0xa0), func(r int) string { return "a" + string(rune(r)) + "b" }),
 		hegel.Map(hegel.Binary(0, 10), func(b []byte) string { return string(b) }),
 	)
 }
@@ -267,7 +268,8 @@ func TestMonitor_checkValidation(t *testing.T) {
 
 		hegel.Test(t, func(ht *hegel.T) {
 			name := hegel.Draw(ht, names())
-			interval := hegel.Draw(ht, intervals())
+			// Often valid, so an invalid name doesn't hide behind an invalid interval
+			interval := hegel.Draw(ht, hegel.OneOf(hegel.Just(time.Hour), intervals()))
 			m := newMemMonitor(ht)
 
 			c, err := m.AddInboundCheck(ht.Context(), name, interval)
@@ -287,7 +289,8 @@ func TestMonitor_checkValidation(t *testing.T) {
 
 		hegel.Test(t, func(ht *hegel.T) {
 			name := hegel.Draw(ht, names())
-			interval := hegel.Draw(ht, intervals())
+			// Often valid, so an invalid name doesn't hide behind an invalid interval
+			interval := hegel.Draw(ht, hegel.OneOf(hegel.Just(time.Hour), intervals()))
 			m := newMemMonitor(ht)
 			c, err := m.AddInboundCheck(ht.Context(), "Backup", time.Hour)
 			is.NotError(ht, err)
