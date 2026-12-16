@@ -166,12 +166,12 @@ func TestMCP(t *testing.T) {
 		var inbound check
 		callTool(t, session, "add_inbound_check", map[string]any{"name": "Backup", "interval": "10m"}, &inbound)
 		e.Clock.Advance(20 * time.Minute)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 
 		var list checks
 		callTool(t, session, "list_checks", nil, &list)
 		is.Equal(t, "down", list.Checks[0].Status)
-		is.Equal(t, "2026-12-16T12:20:00Z", list.Checks[0].Since)
+		is.Equal(t, "2026-12-16T12:11:00Z", list.Checks[0].Since)
 	})
 
 	t.Run("returns tool errors for invalid input and unknown checks", func(t *testing.T) {

@@ -63,6 +63,24 @@ func (e *Env) newMonitor(t *testing.T) *service.Monitor {
 func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
 	t.Helper()
 
+	return service.NewMonitor(service.NewMonitorOptions{
+		Clock:             clock,
+		DB:                db,
+		DeadMansSwitchURL: deadMansSwitchURL,
+		Log:               NewLogger(t),
+		Sender:            NewSender(t, lettermint),
+	})
+}
+
+// NewLogger which logs through the given test.
+func NewLogger(t *testing.T) *slog.Logger {
+	return slog.New(slog.NewTextHandler(&testWriter{t: t}, nil))
+}
+
+// NewSender of alerts to the given fake Lettermint.
+func NewSender(t *testing.T, lettermint *Lettermint) *service.Lettermint {
+	t.Helper()
+
 	sender, err := service.NewLettermint(service.NewLettermintOptions{
 		BaseURL: lettermint.URL,
 		From:    "uptime@example.com",
@@ -72,14 +90,7 @@ func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lette
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	return service.NewMonitor(service.NewMonitorOptions{
-		Clock:             clock,
-		DB:                db,
-		DeadMansSwitchURL: deadMansSwitchURL,
-		Log:               slog.New(slog.NewTextHandler(&testWriter{t: t}, nil)),
-		Sender:            sender,
-	})
+	return sender
 }
 
 // testWriter logs through the test it belongs to, so the monitor says what it did under the test that
@@ -202,10 +213,11 @@ func (c *Counter) SetStatusCode(statusCode int) {
 // Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts.
 type Lettermint struct {
 	*httptest.Server
-	mu       sync.Mutex
-	attempts int
-	emails   []Email
-	failing  bool
+	mu        sync.Mutex
+	attempts  int
+	emails    []Email
+	failing   bool
+	rejecting string
 }
 
 // Email accepted by the fake [Lettermint].
@@ -243,6 +255,11 @@ func NewLettermint(t *testing.T) *Lettermint {
 			http.Error(w, `{"message":"invalid JSON"}`, http.StatusBadRequest)
 			return
 		}
+
+		if l.rejecting != "" && e.Subject == l.rejecting {
+			http.Error(w, `{"message":"The subject is invalid.","errors":{"subject":["The subject is invalid."]}}`, http.StatusUnprocessableEntity)
+			return
+		}
 		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
 		l.emails = append(l.emails, e)
 
@@ -266,6 +283,14 @@ func (l *Lettermint) Attempts() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.attempts
+}
+
+// SetRejecting so the fake answers every send of an email with the given subject with 422 Unprocessable
+// Entity, as Lettermint does for an email it will never accept. The empty subject stops it.
+func (l *Lettermint) SetRejecting(subject string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rejecting = subject
 }
 
 // SetFailing so the fake answers every send with an error, or stops doing so.

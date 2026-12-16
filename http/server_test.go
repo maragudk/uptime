@@ -2,6 +2,7 @@ package http_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,16 +48,11 @@ func TestServer(t *testing.T) {
 
 		spare := servicetest.NewMonitor(t, s4qltest.NewSpare(t, e.DB), e.Clock, e.Lettermint, e.DeadMansSwitch.URL)
 		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
+		errs := make(chan error, 1)
 		go func() {
-			// Waits for the lease until cancelled, since the other instance holds it
-			_ = spare.Prepare(ctx)
-			close(done)
+			errs <- spare.Prepare(ctx)
 		}()
-		t.Cleanup(func() {
-			cancel()
-			<-done
-		})
+		t.Cleanup(cancel)
 
 		spareServer := httptest.NewServer(apphttp.NewServer(apphttp.NewServerOptions{Monitor: spare}).Handler())
 		t.Cleanup(spareServer.Close)
@@ -66,6 +62,15 @@ func TestServer(t *testing.T) {
 
 		// The instance holding the lease serves all the while
 		is.Equal(t, http.StatusOK, post(t, newServer(t, e).URL+"/inbound/"+string(c.ID)).StatusCode)
+
+		// The spare was waiting for the lease all the while, until cancelled
+		select {
+		case err := <-errs:
+			t.Fatal("spare stopped preparing early:", err)
+		default:
+		}
+		cancel()
+		is.True(t, errors.Is(<-errs, context.Canceled))
 	})
 
 	t.Run("answers 404 for an unknown path", func(t *testing.T) {

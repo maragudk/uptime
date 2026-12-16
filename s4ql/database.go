@@ -1,4 +1,4 @@
-// Package s4ql stores checks and unsent alerts in s4ql, a SQL database on S3.
+// Package s4ql stores checks and alerts in s4ql, a SQL database on S3.
 package s4ql
 
 import (
@@ -12,10 +12,9 @@ import (
 	"maragu.dev/s4ql"
 )
 
-// Database of checks and unsent alerts.
+// Database of checks and alerts.
 type Database struct {
 	DB   *sql.DB
-	log  *slog.Logger
 	opts s4ql.Options
 }
 
@@ -41,7 +40,6 @@ func NewDatabase(opts NewDatabaseOptions) *Database {
 	}
 
 	return &Database{
-		log: opts.Log,
 		opts: s4ql.Options{
 			Bucket:          opts.Bucket,
 			Prefix:          opts.Prefix,
@@ -71,6 +69,14 @@ func (d *Database) Connect(ctx context.Context) error {
 func (d *Database) Ping(ctx context.Context) error {
 	if err := d.DB.PingContext(ctx); err != nil {
 		return errors.Wrap(err, "error waiting for the s4ql lease")
+	}
+	return nil
+}
+
+// Serving returns nil if this instance holds the lease now, without waiting for it.
+func (d *Database) Serving(ctx context.Context) error {
+	if _, err := d.DB.ExecContext(ctx, "select 1"); err != nil {
+		return errors.Wrap(err, "error checking that the database serves")
 	}
 	return nil
 }

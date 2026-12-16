@@ -65,7 +65,7 @@ func TestInbound_spans(t *testing.T) {
 		is.NotError(t, err)
 
 		e.Clock.Advance(time.Hour)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 		is.Equal(t, model.StatusDown, e.Monitor.GetChecks()[0].Status)
 
 		is.Equal(t, http.StatusOK, post(t, s.URL+"/inbound/"+string(c.ID)).StatusCode)

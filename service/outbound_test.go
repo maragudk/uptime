@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,9 @@ import (
 	"maragu.dev/is"
 
 	"app/model"
+	"app/s4ql"
 	"app/s4qltest"
+	"app/service"
 	"app/servicetest"
 )
 
@@ -43,7 +46,7 @@ func status(code int) http.HandlerFunc {
 func tick(t *testing.T, e *servicetest.Env) {
 	t.Helper()
 
-	e.Monitor.Tick(t.Context())
+	is.NotError(t, e.Monitor.Tick(t.Context()))
 	e.Clock.Advance(time.Minute)
 }
 
@@ -202,10 +205,9 @@ func TestMonitor_Tick_outbound(t *testing.T) {
 		c, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
 		is.NotError(t, err)
 
-		done := make(chan struct{})
+		errs := make(chan error)
 		go func() {
-			e.Monitor.Tick(t.Context())
-			close(done)
+			errs <- e.Monitor.Tick(t.Context())
 		}()
 
 		// Each attempt is cut off only once the clock reaches its timeout.
@@ -213,11 +215,40 @@ func TestMonitor_Tick_outbound(t *testing.T) {
 			<-hung
 			e.Clock.Advance(10 * time.Second)
 		}
-		<-done
+		is.NotError(t, <-errs)
 
 		is.Equal(t, int64(3), requests.Load())
 		is.Equal(t, model.StatusDown, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 1, len(e.Lettermint.Emails()))
+	})
+
+	t.Run("counts an attempt whose body hangs past the timeout as failed, also after a lot of it", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		hung := make(chan struct{})
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(make([]byte, 2<<20))
+			w.(http.Flusher).Flush()
+			hung <- struct{}{}
+			<-r.Context().Done()
+		})
+		c, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		errs := make(chan error)
+		go func() {
+			errs <- e.Monitor.Tick(t.Context())
+		}()
+
+		for range 3 {
+			<-hung
+			e.Clock.Advance(10 * time.Second)
+		}
+		is.NotError(t, <-errs)
+
+		is.Equal(t, model.StatusDown, getCheck(t, e, c.ID).Status)
 	})
 
 	t.Run("follows a redirect to a target that answers 200, which is up", func(t *testing.T) {
@@ -280,7 +311,7 @@ func TestMonitor_Tick_outbound(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		e.Monitor.Tick(ctx)
+		is.NotError(t, e.Monitor.Tick(ctx))
 
 		is.Equal(t, model.StatusUp, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 0, len(e.Lettermint.Emails()))
@@ -387,6 +418,82 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
 		is.Equal(t, "Up: "+target.URL, emails[1].Subject)
 	})
+
+	t.Run("drops an alert Lettermint will never accept, and sends the later ones", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		var healthy atomic.Bool
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetRejecting("Down: " + target.URL)
+
+		tick(t, e)
+		healthy.Store(true)
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "Up: "+target.URL, emails[0].Subject)
+
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 0, len(alerts))
+	})
+
+	t.Run("keeps changes it fails to save, and saves and sends them in order once it can", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		db := &failingDB{Database: e.DB}
+		db.failing.Store(true)
+		m := service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                db,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            servicetest.NewSender(t, e.Lettermint),
+		})
+		is.NotError(t, m.Prepare(t.Context()))
+
+		var healthy atomic.Bool
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		c, err := m.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+		healthy.Store(true)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		db.failing.Store(false)
+		is.NotError(t, m.Tick(t.Context()))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 2, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+		is.Equal(t, "Up: "+target.URL, emails[1].Subject)
+
+		checks, err := e.DB.GetChecks(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, c.ID, checks[0].ID)
+		is.Equal(t, model.StatusUp, checks[0].Status)
+	})
 }
 
 func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
@@ -459,4 +566,17 @@ func TestMonitor_Tick_outboundSpans(t *testing.T) {
 		is.Equal(t, 1, len(childSpansOf(sr, spans[0], "lettermint.send")))
 		is.Equal(t, 0, len(childSpansOf(sr, spans[1], "lettermint.send")))
 	})
+}
+
+// failingDB fails to save transitions while failing is true.
+type failingDB struct {
+	*s4ql.Database
+	failing atomic.Bool
+}
+
+func (d *failingDB) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error {
+	if d.failing.Load() {
+		return errors.New("oh no")
+	}
+	return d.Database.SaveTransition(ctx, id, status, since, alert)
 }

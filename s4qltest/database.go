@@ -1,9 +1,8 @@
 // Package s4qltest provides testing helpers for the s4ql package.
 //
-// The databases are on a local S3 server: the one at the URL in the environment variable
-// AWS_ENDPOINT_URL, which make test sets for the server it starts with versitygw.sh, or otherwise the
-// one at http://localhost:7072, which CI starts. Each test gets a database of its own, under a prefix of
-// its own in the bucket, which is deleted when the test ends.
+// The databases are on a local S3 server, at the URL in the environment variable AWS_ENDPOINT_URL, or at
+// http://localhost:7072 if it's not set. Each test gets a database of its own, under a prefix of its own
+// in the bucket, which is deleted when the test ends.
 package s4qltest
 
 import (
@@ -82,7 +81,7 @@ func NewSpare(t *testing.T, db *s4ql.Database) *s4ql.Database {
 	return spare
 }
 
-// CountCommits of the given database, which are the objects under the commits/ key prefix.
+// CountCommits of the given database: the objects s4ql keeps under the commits/ key prefix, one per commit.
 func CountCommits(t *testing.T, db *s4ql.Database) int {
 	t.Helper()
 
@@ -131,13 +130,11 @@ func createBucket(t *testing.T, client *s3.Client) {
 	}
 }
 
-var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
-
 // newPrefix for a test, from its name and random characters, so tests and runs don't share one.
 func newPrefix(t *testing.T) string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
-	name := strings.Trim(unsafeChars.ReplaceAllString(t.Name(), "_"), "_")
+	name := strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(t.Name(), "_"), "_")
 	if len(name) > 100 {
 		name = name[:100]
 	}

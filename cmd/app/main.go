@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"go.opentelemetry.io/otel"
+	"golang.org/x/sync/errgroup"
 	"maragu.dev/errors"
 	"maragu.dev/glue/app"
 
@@ -23,6 +24,15 @@ func start(ctx context.Context, log *slog.Logger, eg app.Goer) error {
 		return err
 	}
 
+	sender, err := service.NewLettermint(service.NewLettermintOptions{
+		From: c.senderEmailAddress,
+		Key:  c.lettermintKey,
+		To:   c.recipientEmailAddress,
+	})
+	if err != nil {
+		return errors.Wrap(err, "error creating lettermint sender")
+	}
+
 	db := s4ql.NewDatabase(s4ql.NewDatabaseOptions{
 		Bucket:          c.bucket,
 		Prefix:          c.prefix,
@@ -39,15 +49,6 @@ func start(ctx context.Context, log *slog.Logger, eg app.Goer) error {
 		return err
 	}
 
-	sender, err := service.NewLettermint(service.NewLettermintOptions{
-		From: c.senderEmailAddress,
-		Key:  c.lettermintKey,
-		To:   c.recipientEmailAddress,
-	})
-	if err != nil {
-		return errors.Wrap(err, "error creating lettermint sender")
-	}
-
 	monitor := service.NewMonitor(service.NewMonitorOptions{
 		DB:                db,
 		DeadMansSwitchURL: c.deadMansSwitchURL,
@@ -62,12 +63,17 @@ func start(ctx context.Context, log *slog.Logger, eg app.Goer) error {
 	})
 
 	eg.Go(func() error {
-		return server.Start(ctx)
-	})
-
-	eg.Go(func() error {
-		err := monitor.Start(ctx)
-		// Closing releases the lease, so the next instance serves without waiting for it to run out.
+		// The server and the monitor stop together, if either fails, and the database is closed after both
+		// have, so nothing uses it after that. Closing releases the lease, so the next instance serves
+		// without waiting for it to run out.
+		g, ctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			return server.Start(ctx)
+		})
+		g.Go(func() error {
+			return monitor.Start(ctx)
+		})
+		err := g.Wait()
 		return errors.Join(err, db.Close())
 	})
 

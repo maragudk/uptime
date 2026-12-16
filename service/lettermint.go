@@ -64,7 +64,8 @@ func NewLettermint(opts NewLettermintOptions) (*Lettermint, error) {
 }
 
 // SendAlert by email. The alert's ID is the idempotency key, so Lettermint sends an alert only once
-// within a day, however many times it's sent.
+// within a day, however many times it's sent. An alert Lettermint will never accept gives an error that
+// matches [errAlertRejected].
 func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert) error {
 	ctx, span := l.tracer.Start(ctx, "lettermint.send", trace.WithAttributes(
 		attribute.String("uptime.alert.id", string(a.ID)),
@@ -84,6 +85,10 @@ func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert) error {
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "send failed")
+		// Lettermint answers a request it will never accept with 400 or 422.
+		if errors.Is(err, lettermint.ErrInvalidRequest) || errors.Is(err, lettermint.ErrValidation) {
+			return errors.Join(errAlertRejected, err)
+		}
 		return errors.Wrap(err, "error sending alert email")
 	}
 

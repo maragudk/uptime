@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"maragu.dev/errors"
 
@@ -47,8 +48,8 @@ func (m *Monitor) ChangeOutboundCheck(ctx context.Context, id model.ID, u string
 // The interval is at least a minute, and whole seconds.
 func (m *Monitor) AddInboundCheck(ctx context.Context, name string, interval time.Duration) (model.Check, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return model.Check{}, errors.New("name is empty")
+	if err := validateName(name); err != nil {
+		return model.Check{}, err
 	}
 	if err := validateInterval(interval); err != nil {
 		return model.Check{}, err
@@ -71,6 +72,11 @@ func (m *Monitor) AddInboundCheck(ctx context.Context, name string, interval tim
 // Returns [model.ErrCheckNotFound] if there is no inbound check with the ID.
 func (m *Monitor) ChangeInboundCheck(ctx context.Context, id model.ID, name string, interval time.Duration) (model.Check, error) {
 	name = strings.TrimSpace(name)
+	if name != "" {
+		if err := validateName(name); err != nil {
+			return model.Check{}, err
+		}
+	}
 	if interval != 0 {
 		if err := validateInterval(interval); err != nil {
 			return model.Check{}, err
@@ -87,17 +93,20 @@ func (m *Monitor) ChangeInboundCheck(ctx context.Context, id model.ID, name stri
 	})
 }
 
-// RemoveCheck with the given ID, of either kind. Its unsent alerts are still sent.
+// RemoveCheck with the given ID, of either kind. Its alerts are still sent.
 // Returns [model.ErrCheckNotFound] if there is no check with the ID.
 func (m *Monitor) RemoveCheck(ctx context.Context, id model.ID) error {
 	if !m.Ready() {
 		return errNotReady
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 
-	if _, ok := m.checks[id]; !ok {
+	m.mu.Lock()
+	_, ok := m.checks[id]
+	m.mu.Unlock()
+	if !ok {
 		return model.ErrCheckNotFound
 	}
 
@@ -105,7 +114,9 @@ func (m *Monitor) RemoveCheck(ctx context.Context, id model.ID) error {
 		return err
 	}
 
+	m.mu.Lock()
 	delete(m.checks, id)
+	m.mu.Unlock()
 	return nil
 }
 
@@ -114,43 +125,56 @@ func (m *Monitor) addCheck(ctx context.Context, c model.Check) (model.Check, err
 		return model.Check{}, errNotReady
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 
 	if err := m.db.CreateCheck(ctx, c); err != nil {
 		return model.Check{}, err
 	}
 
-	m.checks[c.ID] = &checkState{Check: c, lastCall: c.Created}
+	m.mu.Lock()
+	m.checks[c.ID] = &checkState{Check: c, lastCall: m.clock.Now()}
+	m.mu.Unlock()
 	return c, nil
 }
 
-// changeCheck of the given kind with the given change, if it changes anything.
+// changeCheck of the given kind with the given change of its configuration, if it changes anything.
 func (m *Monitor) changeCheck(ctx context.Context, id model.ID, kind model.Kind, change func(c *model.Check)) (model.Check, error) {
 	if !m.Ready() {
 		return model.Check{}, errNotReady
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 
+	m.mu.Lock()
 	st, ok := m.checks[id]
-	if !ok || st.Kind != kind {
+	var c model.Check
+	if ok {
+		c = st.Check
+	}
+	m.mu.Unlock()
+	if !ok || c.Kind != kind {
 		return model.Check{}, model.ErrCheckNotFound
 	}
 
-	c := st.Check
-	change(&c)
-	if c == st.Check {
+	changed := c
+	change(&changed)
+	if changed == c {
 		return c, nil
 	}
 
-	if err := m.db.UpdateCheck(ctx, c); err != nil {
+	if err := m.db.UpdateCheck(ctx, changed); err != nil {
 		return model.Check{}, err
 	}
 
-	st.Check = c
-	return c, nil
+	// Only the configuration changes, since the status may have changed meanwhile.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st.Name = changed.Name
+	st.URL = changed.URL
+	st.Interval = changed.Interval
+	return st.Check, nil
 }
 
 // validateURL of an outbound check, which must be an absolute http or https URL.
@@ -165,14 +189,31 @@ func validateURL(u string) error {
 	if parsed.Host == "" {
 		return errors.New("URL has no host")
 	}
+	if parsed.User != nil {
+		return errors.New("URL must not have a user name or password")
+	}
 	return nil
 }
 
-// validateInterval of an inbound check, which must be at least a minute, since inbound deadlines are
-// checked once a minute, and whole seconds, since that's how it's stored.
+// validateName of an inbound check, which is not empty and has no control characters.
+func validateName(name string) error {
+	if name == "" {
+		return errors.New("name is empty")
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return errors.New("name must not have control characters")
+	}
+	return nil
+}
+
+// validateInterval of an inbound check, which must be whole seconds from a minute, since inbound
+// deadlines are checked once a minute, to a year.
 func validateInterval(interval time.Duration) error {
 	if interval < time.Minute {
 		return errors.New("interval must be at least a minute")
+	}
+	if interval > 365*24*time.Hour {
+		return errors.New("interval must be at most a year")
 	}
 	if interval%time.Second != 0 {
 		return errors.New("interval must be whole seconds")

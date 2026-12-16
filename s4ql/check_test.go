@@ -83,7 +83,7 @@ func TestDatabase_Checks(t *testing.T) {
 
 		is.Error(t, model.ErrCheckNotFound, db.UpdateCheck(t.Context(), c))
 		is.Error(t, model.ErrCheckNotFound, db.DeleteCheck(t.Context(), c.ID))
-		is.Error(t, model.ErrCheckNotFound, db.SaveTransition(t.Context(), c.ID, model.StatusDown, created, nil))
+		is.Error(t, model.ErrCheckNotFound, db.SaveTransition(t.Context(), c.ID, model.StatusDown, created, model.Alert{ID: model.NewID("a_"), CheckID: c.ID}))
 	})
 }
 
@@ -100,7 +100,7 @@ func TestDatabase_SaveTransition(t *testing.T) {
 
 		down := created.Add(time.Hour)
 		alert := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusDown, Time: down}
-		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, &alert))
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, alert))
 
 		is.Equal(t, before+1, s4qltest.CountCommits(t, db))
 
@@ -115,18 +115,22 @@ func TestDatabase_SaveTransition(t *testing.T) {
 		is.Equal(t, alert, alerts[0])
 	})
 
-	t.Run("saves no alert if not given one", func(t *testing.T) {
+	t.Run("changes nothing when saving the same transition and alert again", func(t *testing.T) {
 		t.Parallel()
 
 		db := s4qltest.NewDatabase(t)
 		c := newOutbound()
 		is.NotError(t, db.CreateCheck(t.Context(), c))
 
-		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, created, nil))
+		down := created.Add(time.Hour)
+		alert := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusDown, Time: down}
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, alert))
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down, alert))
 
 		alerts, err := db.GetAlerts(t.Context())
 		is.NotError(t, err)
-		is.Equal(t, 0, len(alerts))
+		is.Equal(t, 1, len(alerts))
+		is.Equal(t, alert, alerts[0])
 	})
 }
 
@@ -142,8 +146,8 @@ func TestDatabase_GetAlerts(t *testing.T) {
 
 		up := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusUp, Time: created.Add(2 * time.Minute)}
 		down := model.Alert{ID: model.NewID("a_"), CheckID: c.ID, CheckKind: c.Kind, CheckName: c.Name, Status: model.StatusDown, Time: created.Add(time.Minute)}
-		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down.Time, &down))
-		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusUp, up.Time, &up))
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusDown, down.Time, down))
+		is.NotError(t, db.SaveTransition(t.Context(), c.ID, model.StatusUp, up.Time, up))
 
 		alerts, err := db.GetAlerts(t.Context())
 		is.NotError(t, err)

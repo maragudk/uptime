@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -39,12 +40,50 @@ func TestMonitor_ReceiveInbound(t *testing.T) {
 		for range 5 {
 			e.Clock.Advance(9 * time.Minute)
 			is.NotError(t, e.Monitor.ReceiveInbound(t.Context(), c.ID))
-			e.Monitor.Tick(t.Context())
+			is.NotError(t, e.Monitor.Tick(t.Context()))
 		}
 
 		is.Equal(t, model.StatusUp, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 0, len(e.Lettermint.Emails()))
 		is.Equal(t, commits, s4qltest.CountCommits(t, e.DB))
+	})
+
+	t.Run("marks a check down as of its deadline and then up on a late call before any tick noticed, sending both emails", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		c, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", 10*time.Minute)
+		is.NotError(t, err)
+
+		e.Clock.Advance(15 * time.Minute)
+		is.NotError(t, e.Monitor.ReceiveInbound(t.Context(), c.ID))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 2, len(emails))
+		is.Equal(t, "Down: Backup", emails[0].Subject)
+		is.True(t, strings.Contains(emails[0].Text, "since 2026-12-16 12:11:00 UTC"), emails[0].Text)
+		is.Equal(t, "Up: Backup", emails[1].Subject)
+		is.True(t, strings.Contains(emails[1].Text, "since 2026-12-16 12:15:00 UTC"), emails[1].Text)
+		is.Equal(t, model.StatusUp, getCheck(t, e, c.ID).Status)
+	})
+
+	t.Run("saves a change to up and sends its email even when the call's context is cancelled", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		c, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", 10*time.Minute)
+		is.NotError(t, err)
+		e.Clock.Advance(time.Hour)
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		is.NotError(t, e.Monitor.ReceiveInbound(ctx, c.ID))
+
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+		checks, err := e.DB.GetChecks(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, model.StatusUp, checks[0].Status)
 	})
 }
 
@@ -60,17 +99,18 @@ func TestMonitor_Tick_inbound(t *testing.T) {
 
 		// Exactly the interval and slack is still in time
 		e.Clock.Advance(11 * time.Minute)
-		e.Monitor.Tick(t.Context())
+		deadline := e.Clock.Now()
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 		is.Equal(t, model.StatusUp, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 0, len(e.Lettermint.Emails()))
 
 		e.Clock.Advance(time.Second)
-		down := e.Clock.Now()
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 
+		// The check is down as of its deadline
 		c = getCheck(t, e, c.ID)
 		is.Equal(t, model.StatusDown, c.Status)
-		is.True(t, down.Equal(c.Since))
+		is.True(t, deadline.Equal(c.Since))
 		emails := e.Lettermint.Emails()
 		is.Equal(t, 1, len(emails))
 		is.Equal(t, "Down: Backup", emails[0].Subject)
@@ -89,7 +129,7 @@ func TestMonitor_Tick_inbound(t *testing.T) {
 		c, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", 10*time.Minute)
 		is.NotError(t, err)
 		e.Clock.Advance(time.Hour)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 		is.Equal(t, model.StatusDown, getCheck(t, e, c.ID).Status)
 
 		is.NotError(t, e.Monitor.ReceiveInbound(t.Context(), c.ID))
@@ -111,11 +151,11 @@ func TestMonitor_Tick_inbound(t *testing.T) {
 		e.Clock.Advance(10 * time.Minute)
 		e.Restart(t)
 		e.Clock.Advance(10 * time.Minute)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 		is.Equal(t, model.StatusUp, getCheck(t, e, c.ID).Status)
 
 		e.Clock.Advance(2 * time.Minute)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 		is.Equal(t, model.StatusDown, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 1, len(e.Lettermint.Emails()))
 	})
@@ -127,11 +167,11 @@ func TestMonitor_Tick_inbound(t *testing.T) {
 		c, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", 10*time.Minute)
 		is.NotError(t, err)
 		e.Clock.Advance(time.Hour)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 
 		e.Restart(t)
 		e.Clock.Advance(time.Hour)
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 
 		is.Equal(t, model.StatusDown, getCheck(t, e, c.ID).Status)
 		is.Equal(t, 1, len(e.Lettermint.Emails()))
@@ -148,8 +188,8 @@ func TestMonitor_Tick_inboundSpans(t *testing.T) {
 		is.NotError(t, err)
 
 		e.Clock.Advance(time.Hour)
-		e.Monitor.Tick(t.Context())
-		e.Monitor.Tick(t.Context())
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+		is.NotError(t, e.Monitor.Tick(t.Context()))
 
 		spans := rootSpans(sr, "uptime.inbound_deadline_missed")
 		is.Equal(t, 1, len(spans))

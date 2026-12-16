@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -16,7 +17,7 @@ import (
 )
 
 // runOutboundCheck by calling its URL, and changing its status if the result differs from it.
-// The run is a root span, with the calls as its children.
+// The run is a root span, with the calls, and the saving and sending of a change, as its children.
 func (m *Monitor) runOutboundCheck(ctx context.Context, c model.Check) {
 	ctx, span := m.tracer.Start(ctx, "uptime.outbound_check", trace.WithNewRoot(), trace.WithAttributes(
 		attribute.String("uptime.check.id", string(c.ID)),
@@ -32,6 +33,12 @@ func (m *Monitor) runOutboundCheck(ctx context.Context, c model.Check) {
 		span.SetAttributes(attribute.Int("uptime.check.status_code", statusCode))
 	}
 
+	// A call that failed because of a shutdown says nothing about the check.
+	if ctx.Err() != nil {
+		span.SetAttributes(attribute.Bool("uptime.check.state_changed", false))
+		return
+	}
+
 	status := model.StatusUp
 	if err != nil {
 		status = model.StatusDown
@@ -39,29 +46,19 @@ func (m *Monitor) runOutboundCheck(ctx context.Context, c model.Check) {
 	}
 	span.SetAttributes(attribute.String("uptime.check.result", string(status)))
 
-	// A call that failed because of a shutdown says nothing about the check.
-	if ctx.Err() != nil {
-		span.SetAttributes(attribute.Bool("uptime.check.state_changed", false))
-		return
-	}
-
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	// The check may have been removed or changed during the call, which makes the result stale.
 	st, ok := m.checks[c.ID]
-	if !ok || st.URL != c.URL || st.Status == status {
-		span.SetAttributes(attribute.Bool("uptime.check.state_changed", false))
-		return
+	changed := ok && st.URL == c.URL && st.Status != status
+	if changed {
+		m.changeLocked(ctx, st, status, m.clock.Now())
 	}
+	m.mu.Unlock()
 
-	if err := m.transitionLocked(ctx, st, status); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "saving transition failed")
-		span.SetAttributes(attribute.Bool("uptime.check.state_changed", false))
-		return
+	span.SetAttributes(attribute.Bool("uptime.check.state_changed", changed))
+	if changed {
+		m.tryDeliver(ctx)
 	}
-	span.SetAttributes(attribute.Bool("uptime.check.state_changed", true))
 }
 
 // callWithRetries of the URL, up to 3 attempts in all, with exponential backoff and jitter between
@@ -69,11 +66,11 @@ func (m *Monitor) runOutboundCheck(ctx context.Context, c model.Check) {
 // of the last attempt, which is nil if an attempt succeeded.
 // The attempts take at most 10 seconds each, and the pauses between them at most 3 seconds in all, so
 // a call is done well within the minute.
-func (m *Monitor) callWithRetries(ctx context.Context, url string) (statusCode, attempts int, err error) {
+func (m *Monitor) callWithRetries(ctx context.Context, u string) (statusCode, attempts int, err error) {
 	backoff := time.Second
 
 	for attempts = 1; ; attempts++ {
-		statusCode, err = m.call(ctx, url)
+		statusCode, err = m.call(ctx, u)
 		if err == nil || attempts == 3 {
 			return statusCode, attempts, err
 		}
@@ -89,11 +86,11 @@ func (m *Monitor) callWithRetries(ctx context.Context, url string) (statusCode, 
 
 // call the URL with a GET request, following redirects, which succeeds if the final response is 2xx
 // within 10 seconds. It returns the final status code, if any.
-func (m *Monitor) call(ctx context.Context, url string) (int, error) {
+func (m *Monitor) call(ctx context.Context, u string) (int, error) {
 	ctx, cancel := m.clock.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return 0, errors.Wrap(err, "error creating request")
 	}
@@ -101,14 +98,19 @@ func (m *Monitor) call(ctx context.Context, url string) (int, error) {
 
 	res, err := m.client.Do(req)
 	if err != nil {
+		// The error of the request itself, without the URL, which can hold a secret.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return 0, errors.Wrap(err, "error making request")
 	}
 	defer func() {
 		_ = res.Body.Close()
 	}()
 
-	// Reading some of the body within the same time limit catches a target that hangs after its headers.
-	if _, err := io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20)); err != nil {
+	// Reading the body within the same time limit catches a target that hangs after its headers.
+	if _, err := io.Copy(io.Discard, res.Body); err != nil {
 		return res.StatusCode, errors.Wrap(err, "error reading response body")
 	}
 

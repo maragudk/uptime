@@ -13,6 +13,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"maragu.dev/errors"
 
@@ -21,28 +22,36 @@ import (
 
 // database the [Monitor] keeps checks and unsent alerts in.
 type database interface {
+	// Ping waits until the database serves, or the context is done.
 	Ping(ctx context.Context) error
+	// Serving returns nil if the database serves now, without waiting.
+	Serving(ctx context.Context) error
 	Migrate(ctx context.Context) error
 	GetChecks(ctx context.Context) ([]model.Check, error)
 	CreateCheck(ctx context.Context, c model.Check) error
 	UpdateCheck(ctx context.Context, c model.Check) error
 	DeleteCheck(ctx context.Context, id model.ID) error
-	SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert *model.Alert) error
+	SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error
 	GetAlerts(ctx context.Context) ([]model.Alert, error)
 	DeleteAlert(ctx context.Context, id model.ID) error
 }
 
-// alertSender sends an alert to a human.
+// alertSender sends an alert to a human. An error matching [errAlertRejected] means the alert can never
+// be sent.
 type alertSender interface {
 	SendAlert(ctx context.Context, a model.Alert) error
 }
 
+// errAlertRejected is matched by the error of an alert that can't be sent, however often it's tried.
+var errAlertRejected = errors.New("alert rejected")
+
 // Monitor runs the checks, and alerts when one changes between up and down.
 //
-// The checks and the unsent alerts are kept in memory as well as in the database, and the database is
-// written only when a check changes between up and down, when an alert about that has been sent, and
-// when check configuration changes. Each change of a check is saved together with its alert before the
-// alert is sent, so a crash can make an alert go out twice, but never lose it.
+// A change is first recorded in memory, then saved in the database together with an alert about it, and
+// the alert is sent and deleted from the database after that, all in the order the changes happened.
+// Saving and sending that fail are tried again on the next tick. So a crash can make an alert go out
+// twice, but once it's saved, never lose it. The database is written only for those changes and alerts,
+// and when check configuration changes.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -53,11 +62,17 @@ type Monitor struct {
 	sender            alertSender
 	tracer            trace.Tracer
 
-	// mu guards checks and alerts, and is held while changing them in the database too, so memory and
-	// the database change in the same order.
-	mu     sync.Mutex
-	checks map[model.ID]*checkState
-	alerts []*unsentAlert
+	// mu guards checks, unsaved, and unsent. It's never held while saving changes or sending alerts.
+	mu      sync.Mutex
+	checks  map[model.ID]*checkState
+	unsaved []*transition
+	unsent  []*unsentAlert
+
+	// configMu is held while changing check configuration, so one change runs at a time.
+	configMu sync.Mutex
+
+	// deliverMu is held while saving changes and sending alerts, so one deliverer runs at a time.
+	deliverMu sync.Mutex
 }
 
 // checkState is a check, and what's known about it only in memory.
@@ -69,9 +84,16 @@ type checkState struct {
 	lastCall time.Time
 }
 
+// transition of a check that hasn't been saved yet, with the alert about it.
+type transition struct {
+	alert  model.Alert
+	parent trace.SpanContext // parent of the spans of the first attempt to save it
+}
+
 // unsentAlert is an alert saved in the database, which hasn't been deleted from it yet.
 type unsentAlert struct {
 	model.Alert
+	parent trace.SpanContext // parent of the span of the first attempt to send it
 
 	// sent is true once the alert has been sent, but deleting it from the database failed.
 	sent bool
@@ -110,9 +132,9 @@ func NewMonitor(opts NewMonitorOptions) *Monitor {
 }
 
 // Start the monitor by preparing it with [Monitor.Prepare], and then running a [Monitor.Tick] at once
-// and once a minute after that, until the context is done.
+// and once a minute after that, until the context is done or a tick fails.
 func (m *Monitor) Start(ctx context.Context) error {
-	m.log.Info("Waiting for the database lease")
+	m.log.Info("Waiting for the database to serve")
 	if err := m.Prepare(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -125,7 +147,12 @@ func (m *Monitor) Start(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		m.Tick(ctx)
+		if err := m.Tick(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
 
 		select {
 		case <-ctx.Done():
@@ -135,9 +162,8 @@ func (m *Monitor) Start(ctx context.Context) error {
 	}
 }
 
-// Prepare the monitor by waiting until the database serves, which is when this instance holds its
-// lease, migrating it, and loading the checks and the unsent alerts. The monitor is ready after that.
-// Every inbound check's clock starts now.
+// Prepare the monitor by waiting until the database serves, migrating it, and loading the checks and the
+// unsent alerts. The monitor is ready after that. Every inbound check's clock starts now.
 func (m *Monitor) Prepare(ctx context.Context) error {
 	if err := m.db.Ping(ctx); err != nil {
 		return err
@@ -164,9 +190,10 @@ func (m *Monitor) Prepare(ctx context.Context) error {
 	for _, c := range checks {
 		m.checks[c.ID] = &checkState{Check: c, lastCall: now}
 	}
-	m.alerts = nil
+	m.unsaved = nil
+	m.unsent = nil
 	for _, a := range alerts {
-		m.alerts = append(m.alerts, &unsentAlert{Alert: a})
+		m.unsent = append(m.unsent, &unsentAlert{Alert: a})
 	}
 	m.mu.Unlock()
 
@@ -174,18 +201,35 @@ func (m *Monitor) Prepare(ctx context.Context) error {
 	return nil
 }
 
-// Ready is true once the monitor is prepared, see [Monitor.Prepare].
+// Ready is true once the monitor is prepared, see [Monitor.Prepare], until a tick finds that the database
+// doesn't serve anymore.
 func (m *Monitor) Ready() bool {
 	return m.ready.Load()
 }
 
-// Tick runs everything that runs once a minute: it sends the alerts that couldn't be sent before, calls
-// the dead man's switch, runs every outbound check, and checks the inbound checks' deadlines. It returns
-// when all of that is done. Ticks must not overlap.
-func (m *Monitor) Tick(ctx context.Context) {
-	m.sendUnsentAlertsInTick(ctx)
+// Tick runs everything that runs once a minute: it saves the changes and sends the alerts that are left
+// from before, then checks the inbound checks' deadlines, calls the dead man's switch, and runs every
+// outbound check. It returns when all of that is done. Ticks must not overlap.
+//
+// If the database doesn't serve, the tick does nothing else, the monitor isn't ready anymore, and the
+// error is returned, since nothing can be saved, and another instance may have taken over.
+func (m *Monitor) Tick(ctx context.Context) error {
+	if err := m.db.Serving(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		m.ready.Store(false)
+		m.log.Error("Database doesn't serve anymore", "error", err)
+		return errors.Wrap(err, "database doesn't serve anymore")
+	}
+
+	m.deliverLeftovers(ctx)
 
 	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		m.checkInboundDeadlines(ctx)
+	})
 
 	wg.Go(func() {
 		m.callDeadMansSwitch(ctx)
@@ -198,13 +242,7 @@ func (m *Monitor) Tick(ctx context.Context) {
 	}
 
 	wg.Wait()
-
-	// Nothing more to do when shutting down, and a check that failed because of it isn't down.
-	if ctx.Err() != nil {
-		return
-	}
-
-	m.checkInboundDeadlines(ctx)
+	return nil
 }
 
 // getChecksOfKind from memory.
@@ -221,75 +259,159 @@ func (m *Monitor) getChecksOfKind(kind model.Kind) []model.Check {
 	return checks
 }
 
-// transitionLocked changes the given check to the given status, which must differ from its current
-// one. The change is saved together with an alert about it, and the unsent alerts are sent after that.
-// Only an error from saving the change is returned, and nothing has changed then.
-// The caller must hold mu.
-func (m *Monitor) transitionLocked(ctx context.Context, st *checkState, status model.Status) error {
-	now := m.clock.Now()
+// changeLocked the given check to the given status as of the given time, in memory, and queue the change
+// and an alert about it to be saved and sent by [Monitor.deliver]. The span in the context becomes the
+// parent of the spans of saving and sending it. Requires mu to be held.
+func (m *Monitor) changeLocked(ctx context.Context, st *checkState, status model.Status, since time.Time) {
+	st.Status = status
+	st.Since = since
 
-	alert := model.Alert{
-		ID:        model.NewID("a_"),
-		CheckID:   st.ID,
-		CheckKind: st.Kind,
-		CheckName: st.Name,
-		Status:    status,
-		Time:      now,
-	}
-
-	if err := m.db.SaveTransition(ctx, st.ID, status, now, &alert); err != nil {
-		m.log.Error("Error saving check transition", "check_id", st.ID, "status", status, "error", err)
-		return err
-	}
+	m.unsaved = append(m.unsaved, &transition{
+		alert: model.Alert{
+			ID:        model.NewID("a_"),
+			CheckID:   st.ID,
+			CheckKind: st.Kind,
+			CheckName: st.Name,
+			Status:    status,
+			Time:      since,
+		},
+		parent: trace.SpanContextFromContext(ctx),
+	})
 
 	m.log.Info("Check changed", "check_id", st.ID, "name", st.Name, "status", status)
-
-	st.Status = status
-	st.Since = now
-	m.alerts = append(m.alerts, &unsentAlert{Alert: alert})
-
-	m.sendUnsentAlertsLocked(ctx)
-	return nil
 }
 
-// sendUnsentAlertsInTick in a span of their own, if there are any.
-func (m *Monitor) sendUnsentAlertsInTick(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// tryDeliver with [Monitor.deliverLocked], unless another deliverer is busy, which then delivers this
+// change too, or the next tick does.
+func (m *Monitor) tryDeliver(ctx context.Context) {
+	if !m.deliverMu.TryLock() {
+		return
+	}
+	defer m.deliverMu.Unlock()
 
-	if len(m.alerts) == 0 {
+	m.deliverLocked(ctx)
+}
+
+// deliverLeftovers of earlier attempts, and changes no deliverer has picked up, in a span of their own if
+// there are any.
+func (m *Monitor) deliverLeftovers(ctx context.Context) {
+	m.deliverMu.Lock()
+	defer m.deliverMu.Unlock()
+
+	m.mu.Lock()
+	empty := len(m.unsaved) == 0 && len(m.unsent) == 0
+	m.mu.Unlock()
+	if empty {
 		return
 	}
 
-	ctx, span := m.tracer.Start(ctx, "uptime.send_unsent_alerts", trace.WithNewRoot())
+	ctx, span := m.tracer.Start(ctx, "uptime.deliver_alerts", trace.WithNewRoot())
 	defer span.End()
 
-	m.sendUnsentAlertsLocked(ctx)
+	m.deliverLocked(ctx)
 }
 
-// sendUnsentAlertsLocked oldest first, deleting each from the database once sent.
-// It stops at the first alert that can't be sent, so alerts are sent in order, and the rest are tried
-// again on the next tick. An alert that was sent but couldn't be deleted isn't sent again.
-// The caller must hold mu.
-func (m *Monitor) sendUnsentAlertsLocked(ctx context.Context) {
-	for len(m.alerts) > 0 {
-		a := m.alerts[0]
+// deliverLocked the queued changes by saving them with their alerts, and then sends the alerts and deletes
+// them once sent, oldest first. Saving stops at the first change that can't be saved, and sending at the
+// first alert that can't be sent, so everything happens in order; what's left is tried again on the next
+// tick. An alert that was sent but couldn't be deleted isn't sent again, and an alert that can never be
+// sent is dropped. Requires deliverMu to be held.
+func (m *Monitor) deliverLocked(ctx context.Context) {
+	for {
+		saved := m.saveLocked(ctx)
+		sent := m.sendLocked(ctx)
+		if !saved || !sent {
+			return
+		}
+
+		// Changes recorded while sending are delivered too, since their deliverers didn't get to.
+		m.mu.Lock()
+		done := len(m.unsaved) == 0
+		m.mu.Unlock()
+		if done {
+			return
+		}
+	}
+}
+
+// saveLocked the queued changes with their alerts, oldest first, and returns whether all were saved.
+// Requires deliverMu to be held.
+func (m *Monitor) saveLocked(ctx context.Context) bool {
+	for {
+		m.mu.Lock()
+		if len(m.unsaved) == 0 {
+			m.mu.Unlock()
+			return true
+		}
+		t := m.unsaved[0]
+		m.mu.Unlock()
+
+		saveCtx := withParent(ctx, &t.parent)
+		a := t.alert
+		err := m.db.SaveTransition(saveCtx, a.CheckID, a.Status, a.Time, a)
+		if err != nil && !errors.Is(err, model.ErrCheckNotFound) {
+			m.log.Error("Error saving check change, trying again next tick", "check_id", a.CheckID, "error", err)
+			return false
+		}
+
+		m.mu.Lock()
+		m.unsaved = m.unsaved[1:]
+		if err == nil {
+			m.unsent = append(m.unsent, &unsentAlert{Alert: a, parent: trace.SpanContextFromContext(saveCtx)})
+		}
+		m.mu.Unlock()
+
+		if err != nil {
+			m.log.Info("Check was removed before its change was saved, dropping the change", "check_id", a.CheckID)
+		}
+	}
+}
+
+// sendLocked the saved alerts, oldest first, deleting each once sent, and returns whether all were sent.
+// Requires deliverMu to be held.
+func (m *Monitor) sendLocked(ctx context.Context) bool {
+	for {
+		m.mu.Lock()
+		if len(m.unsent) == 0 {
+			m.mu.Unlock()
+			return true
+		}
+		a := m.unsent[0]
+		m.mu.Unlock()
 
 		if !a.sent {
-			if err := m.sender.SendAlert(ctx, a.Alert); err != nil {
-				m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
-				return
+			sendCtx := withParent(ctx, &a.parent)
+			if err := m.sender.SendAlert(sendCtx, a.Alert); err != nil {
+				if !errors.Is(err, errAlertRejected) {
+					m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
+					return false
+				}
+				m.log.Error("Alert rejected, dropping it", "alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
+				trace.SpanFromContext(ctx).SetStatus(codes.Error, "alert rejected")
 			}
 			a.sent = true
 		}
 
 		if err := m.db.DeleteAlert(ctx, a.ID); err != nil {
 			m.log.Error("Error deleting sent alert, trying again next tick", "alert_id", a.ID, "error", err)
-			return
+			return false
 		}
 
-		m.alerts = m.alerts[1:]
+		m.mu.Lock()
+		m.unsent = m.unsent[1:]
+		m.mu.Unlock()
 	}
+}
+
+// withParent span context for a first attempt, if there is one, which is then cleared, so later attempts
+// are children of the span in the given context instead.
+func withParent(ctx context.Context, parent *trace.SpanContext) context.Context {
+	if !parent.IsValid() {
+		return ctx
+	}
+	ctx = trace.ContextWithSpanContext(ctx, *parent)
+	*parent = trace.SpanContext{}
+	return ctx
 }
 
 // GetChecks with their status, oldest first.
@@ -311,4 +433,4 @@ func (m *Monitor) GetChecks() []model.Check {
 }
 
 // errNotReady is returned by operations called before the monitor is ready.
-var errNotReady = errors.New("not ready, waiting for the database lease")
+var errNotReady = errors.New("not ready")

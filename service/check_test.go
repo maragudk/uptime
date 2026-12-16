@@ -97,15 +97,17 @@ func TestMonitor_checks(t *testing.T) {
 
 		e := servicetest.NewEnv(t)
 
-		for _, u := range []string{"", "example.com", "ftp://example.com", "https://", "http://exa mple.com"} {
+		for _, u := range []string{"", "example.com", "ftp://example.com", "https://", "http://exa mple.com", "https://me:secret@example.com"} {
 			_, err := e.Monitor.AddOutboundCheck(t.Context(), u)
 			is.True(t, err != nil, "expected an error for URL "+u)
 		}
 
-		_, err := e.Monitor.AddInboundCheck(t.Context(), " ", time.Hour)
-		is.True(t, err != nil, "expected an error for an empty name")
+		for _, name := range []string{" ", "Back\nup", "Back\x00up"} {
+			_, err := e.Monitor.AddInboundCheck(t.Context(), name, time.Hour)
+			is.True(t, err != nil, "expected an error for name "+name)
+		}
 
-		for _, interval := range []time.Duration{0, -time.Hour, 59 * time.Second, time.Minute + time.Millisecond} {
+		for _, interval := range []time.Duration{0, -time.Hour, 59 * time.Second, time.Minute + time.Millisecond, 366 * 24 * time.Hour} {
 			_, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", interval)
 			is.True(t, err != nil, "expected an error for interval "+interval.String())
 		}

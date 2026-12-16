@@ -1,4 +1,4 @@
-// Package model holds the domain types shared by the other packages.
+// Package model holds the domain types of uptime: checks and alerts.
 package model
 
 import (

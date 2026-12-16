@@ -41,7 +41,7 @@ type NewServerOptions struct {
 	Monitor monitor
 }
 
-// NewServer which answers every request with 503 Service Unavailable until the monitor is ready.
+// NewServer which answers every request with 503 Service Unavailable while the monitor isn't ready.
 func NewServer(opts NewServerOptions) *Server {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
@@ -58,7 +58,7 @@ func NewServer(opts NewServerOptions) *Server {
 	}
 }
 
-// Handler of the server, for testing.
+// Handler of the server, with every route and middleware.
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
@@ -95,12 +95,11 @@ func (s *Server) Start(ctx context.Context) error {
 	return <-errs
 }
 
-// ready answers every request with 503 Service Unavailable until the monitor is ready, which is when
-// this instance holds the database lease.
+// ready answers every request with 503 Service Unavailable while the monitor isn't ready.
 func ready(m monitor, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !m.Ready() {
-			http.Error(w, "Service Unavailable: waiting for the database lease", http.StatusServiceUnavailable)
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -111,7 +110,7 @@ func ready(m monitor, next http.Handler) http.Handler {
 //
 // Trace context arriving with a request never becomes the span's parent, so every request is a root
 // span. A request with remote trace context gets that as a span link instead, which keeps the
-// correlation without letting the caller decide how this service's traces are grouped and sampled.
+// correlation while this service alone decides how its traces are grouped and sampled.
 func openTelemetry(next http.Handler) http.Handler {
 	return otelhttp.NewHandler(next, "",
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {

@@ -42,3 +42,20 @@ func TestMonitor_Start(t *testing.T) {
 		is.NotError(t, <-errs)
 	})
 }
+
+func TestMonitor_Tick(t *testing.T) {
+	t.Parallel()
+
+	t.Run("returns an error and isn't ready anymore when the database doesn't serve, without calling the dead man's switch", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		is.True(t, e.Monitor.Ready())
+		is.NotError(t, e.DB.Close())
+
+		err := e.Monitor.Tick(t.Context())
+		is.True(t, err != nil, "expected an error")
+		is.True(t, !e.Monitor.Ready())
+		is.Equal(t, 0, len(e.DeadMansSwitch.Requests()))
+	})
+}

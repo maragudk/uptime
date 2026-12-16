@@ -65,7 +65,7 @@ func (d *Database) UpdateCheck(ctx context.Context, c model.Check) error {
 	return checkAffected(res)
 }
 
-// DeleteCheck with the given ID. Its unsent alerts stay, so they are still sent.
+// DeleteCheck with the given ID. Its alerts stay.
 // Returns [model.ErrCheckNotFound] if there is no check with the ID.
 func (d *Database) DeleteCheck(ctx context.Context, id model.ID) error {
 	res, err := d.DB.ExecContext(ctx, `delete from checks where id = ?`, string(id))
@@ -87,10 +87,11 @@ func checkAffected(res sql.Result) error {
 	return nil
 }
 
-// SaveTransition of the check with the given ID to the given status, and an alert about it if not nil,
-// in one transaction, so the alert is persisted if and only if the transition is.
+// SaveTransition of the check with the given ID to the given status, and the alert about it, in one
+// transaction, so the alert is saved if and only if the transition is. Saving the same transition and
+// alert again changes nothing.
 // Returns [model.ErrCheckNotFound] if there is no check with the ID.
-func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert *model.Alert) error {
+func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error {
 	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.Wrap(err, "error beginning transaction")
@@ -107,12 +108,11 @@ func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model
 		return err
 	}
 
-	if alert != nil {
-		_, err := tx.ExecContext(ctx, `insert into alerts (id, check_id, check_kind, check_name, status, time) values (?, ?, ?, ?, ?, ?)`,
-			string(alert.ID), string(alert.CheckID), string(alert.CheckKind), alert.CheckName, string(alert.Status), formatTime(alert.Time))
-		if err != nil {
-			return errors.Wrap(err, "error inserting alert")
-		}
+	_, err = tx.ExecContext(ctx, `insert into alerts (id, check_id, check_kind, check_name, status, time) values (?, ?, ?, ?, ?, ?)
+		on conflict (id) do nothing`,
+		string(alert.ID), string(alert.CheckID), string(alert.CheckKind), alert.CheckName, string(alert.Status), formatTime(alert.Time))
+	if err != nil {
+		return errors.Wrap(err, "error inserting alert")
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -121,7 +121,7 @@ func (d *Database) SaveTransition(ctx context.Context, id model.ID, status model
 	return nil
 }
 
-// GetAlerts not sent yet, oldest first.
+// GetAlerts, oldest first.
 func (d *Database) GetAlerts(ctx context.Context) ([]model.Alert, error) {
 	rows, err := d.DB.QueryContext(ctx, `select id, check_id, check_kind, check_name, status, time from alerts order by time, id`)
 	if err != nil {
@@ -149,7 +149,7 @@ func (d *Database) GetAlerts(ctx context.Context) ([]model.Alert, error) {
 	return alerts, nil
 }
 
-// DeleteAlert with the given ID, once it has been sent.
+// DeleteAlert with the given ID.
 func (d *Database) DeleteAlert(ctx context.Context, id model.ID) error {
 	if _, err := d.DB.ExecContext(ctx, `delete from alerts where id = ?`, string(id)); err != nil {
 		return errors.Wrap(err, "error deleting alert")
