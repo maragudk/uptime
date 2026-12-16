@@ -2,16 +2,20 @@ package service_test
 
 import (
 	"context"
+	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"hegel.dev/go/hegel"
 	"maragu.dev/glue/oteltest"
 	"maragu.dev/is"
 
 	"app/model"
 	"app/s4qltest"
+	"app/service"
 	"app/servicetest"
 )
 
@@ -199,5 +203,84 @@ func TestMonitor_Tick_inboundSpans(t *testing.T) {
 		is.True(t, oteltest.HasAttribute(attrs, attribute.String("uptime.check.name", "Backup")))
 		is.True(t, oteltest.HasAttribute(attrs, attribute.Bool("uptime.check.state_changed", true)))
 		is.Equal(t, 1, len(childSpansOf(sr, spans[0], "lettermint.send")))
+	})
+}
+
+func TestMonitor_inboundDeadline(t *testing.T) {
+	t.Parallel()
+
+	t.Run("is exactly 110% of the interval after the last call, for any valid interval, noticed by a tick or a late call", func(t *testing.T) {
+		t.Parallel()
+
+		deadMansSwitch := servicetest.NewCounter(t, http.StatusOK)
+		lettermint := servicetest.NewLettermint(t)
+
+		hegel.Test(t, func(ht *hegel.T) {
+			// Each case's monitor has its own HTTP client, so closing the connections it leaves keeps many
+			// cases from using up the local ports.
+			defer func() {
+				deadMansSwitch.CloseClientConnections()
+				lettermint.CloseClientConnections()
+			}()
+
+			seconds := hegel.Draw(ht, hegel.Integers(int64(60), int64(365*24*60*60)))
+			interval := time.Duration(seconds) * time.Second
+			// Computed apart from the code under test: 1.1 seconds per second of interval.
+			slackAndInterval := time.Duration(seconds) * 1100 * time.Millisecond
+
+			clock := servicetest.NewClock()
+			m := service.NewMonitor(service.NewMonitorOptions{
+				Clock:             clock,
+				DB:                newMemBackend(),
+				DeadMansSwitchURL: deadMansSwitch.URL,
+				Log:               slog.New(slog.DiscardHandler),
+				Sender:            servicetest.NewSender(ht.T, lettermint),
+			})
+			is.NotError(ht, m.Prepare(ht.Context()))
+			c, err := m.AddInboundCheck(ht.Context(), "Backup", interval)
+			is.NotError(ht, err)
+			emails := len(lettermint.Answered())
+
+			// A call within the interval moves the deadline.
+			clock.Advance(time.Duration(hegel.Draw(ht, hegel.Integers(int64(0), int64(interval)))))
+			is.NotError(ht, m.ReceiveInbound(ht.Context(), c.ID))
+			deadline := clock.Now().Add(slackAndInterval)
+
+			late := hegel.Draw(ht, hegel.OneOf(
+				hegel.Just(time.Duration(0)),
+				hegel.Just(time.Nanosecond),
+				hegel.Map(hegel.Integers(int64(1), int64(interval)), func(d int64) time.Duration { return time.Duration(d) }),
+			))
+			clock.Advance(deadline.Add(late).Sub(clock.Now()))
+			at := clock.Now()
+
+			if hegel.Draw(ht, hegel.Booleans()) {
+				is.NotError(ht, m.Tick(ht.Context()))
+				c = getCheckOf(ht, m, c.ID)
+				if late == 0 {
+					is.Equal(ht, model.StatusUp, c.Status, "on the deadline")
+					is.Equal(ht, emails, len(lettermint.Answered()))
+					return
+				}
+				is.Equal(ht, model.StatusDown, c.Status, "after the deadline")
+				is.True(ht, deadline.Equal(c.Since), "down since", c.Since, "and not the deadline", deadline)
+				is.Equal(ht, emails+1, len(lettermint.Answered()))
+				return
+			}
+
+			is.NotError(ht, m.ReceiveInbound(ht.Context(), c.ID))
+			c = getCheckOf(ht, m, c.ID)
+			is.Equal(ht, model.StatusUp, c.Status)
+			if late == 0 {
+				is.Equal(ht, emails, len(lettermint.Answered()), "emails for a call on the deadline")
+				return
+			}
+			is.True(ht, at.Equal(c.Since), "up since", c.Since, "and not the call at", at)
+			answered := lettermint.Answered()[emails:]
+			is.Equal(ht, 2, len(answered), "emails for a late call")
+			is.Equal(ht, "Down: Backup", answered[0].Subject)
+			is.True(ht, strings.Contains(answered[0].Text, deadline.UTC().Format("2006-01-02 15:04:05 MST")), answered[0].Text)
+			is.Equal(ht, "Up: Backup", answered[1].Subject)
+		}, hegel.WithTestCases(servicetest.PropertyCases(t, 200)))
 	})
 }

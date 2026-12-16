@@ -3,9 +3,12 @@ package service_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"hegel.dev/go/hegel"
 	"maragu.dev/glue/oteltest"
 	"maragu.dev/is"
 
@@ -494,6 +498,215 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		is.Equal(t, c.ID, checks[0].ID)
 		is.Equal(t, model.StatusUp, checks[0].Status)
 	})
+
+	t.Run("sends alerts it saved before, while a later change fails to save", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		db := &failingDB{Database: e.DB}
+		m := service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                db,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            servicetest.NewSender(t, e.Lettermint),
+		})
+		is.NotError(t, m.Prepare(t.Context()))
+
+		first, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := m.AddOutboundCheck(t.Context(), first.URL)
+		is.NotError(t, err)
+
+		// The first check's alert is saved, but Lettermint fails to take it
+		e.Lettermint.SetFailing(true)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		// The second check's change can't be saved
+		db.failing.Store(true)
+		second, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err = m.AddOutboundCheck(t.Context(), second.URL)
+		is.NotError(t, err)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+
+		// Once Lettermint takes alerts again, the first alert goes out, though the second change still can't be saved
+		e.Lettermint.SetFailing(false)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "Down: "+first.URL, emails[0].Subject)
+
+		db.failing.Store(false)
+		is.NotError(t, m.Tick(t.Context()))
+		emails = e.Lettermint.Emails()
+		is.Equal(t, 2, len(emails))
+		is.Equal(t, "Down: "+second.URL, emails[1].Subject)
+	})
+
+	t.Run("sends later alerts while a sent alert can't be deleted, and doesn't send that one again", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		db := &failingDB{Database: e.DB}
+		db.deletesFail.Store(true)
+		m := service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                db,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            servicetest.NewSender(t, e.Lettermint),
+		})
+		is.NotError(t, m.Prepare(t.Context()))
+
+		first, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := m.AddOutboundCheck(t.Context(), first.URL)
+		is.NotError(t, err)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+
+		second, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err = m.AddOutboundCheck(t.Context(), second.URL)
+		is.NotError(t, err)
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 2, len(emails))
+		is.Equal(t, "Down: "+first.URL, emails[0].Subject)
+		is.Equal(t, "Down: "+second.URL, emails[1].Subject)
+
+		db.deletesFail.Store(false)
+		is.NotError(t, m.Tick(t.Context()))
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 0, len(alerts))
+	})
+
+	t.Run("sends an alert that was saved when saving seemed to fail, also if its check is removed before saving it again", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		db := &failingDB{Database: e.DB}
+		db.unknown.Store(true)
+		m := service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                db,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            servicetest.NewSender(t, e.Lettermint),
+		})
+		is.NotError(t, m.Prepare(t.Context()))
+
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		c, err := m.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		is.NotError(t, m.Tick(t.Context()))
+		e.Clock.Advance(time.Minute)
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		db.unknown.Store(false)
+		is.NotError(t, m.RemoveCheck(t.Context(), c.ID))
+		is.NotError(t, m.Tick(t.Context()))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 0, len(alerts))
+	})
+
+	t.Run("saves a change recorded while another alert fails to send, without waiting for the next tick", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		sender := &blockingSender{
+			alertSender: servicetest.NewSender(t, e.Lettermint),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		m := service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                e.DB,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            sender,
+		})
+		is.NotError(t, m.Prepare(t.Context()))
+
+		inbound, err := m.AddInboundCheck(t.Context(), "Backup", time.Minute)
+		is.NotError(t, err)
+		e.Clock.Advance(2 * time.Minute)
+		is.NotError(t, m.Tick(t.Context()))
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		outbound, err := m.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		// The tick saves the outbound check's change and blocks sending its alert, while the inbound check is
+		// called, which records its change to up. Then the send fails.
+		sender.armed.Store(true)
+		ticked := make(chan error)
+		go func() {
+			ticked <- m.Tick(t.Context())
+		}()
+		select {
+		case <-sender.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("tick never sent the outbound check's alert")
+		}
+		is.NotError(t, m.ReceiveInbound(t.Context(), inbound.ID))
+		close(sender.release)
+		is.NotError(t, <-ticked)
+
+		checks, err := e.DB.GetChecks(t.Context())
+		is.NotError(t, err)
+		for _, c := range checks {
+			switch c.ID {
+			case inbound.ID:
+				is.Equal(t, model.StatusUp, c.Status, "inbound check status in the database")
+			case outbound.ID:
+				is.Equal(t, model.StatusDown, c.Status, "outbound check status in the database")
+			}
+		}
+
+		// Nothing more is sent after the failed send, until the next tick sends both alerts in order
+		is.Equal(t, 1, e.Lettermint.Attempts())
+		e.Clock.Advance(time.Minute)
+		is.NotError(t, m.Tick(t.Context()))
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 3, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[1].Subject)
+		is.Equal(t, "Up: Backup", emails[2].Subject)
+	})
+}
+
+// blockingSender of alerts which, once armed, blocks its first send until released, and then fails it.
+// Later sends go through.
+type blockingSender struct {
+	alertSender interface {
+		SendAlert(ctx context.Context, a model.Alert) error
+	}
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSender) SendAlert(ctx context.Context, a model.Alert) error {
+	if s.armed.CompareAndSwap(true, false) {
+		close(s.entered)
+		<-s.release
+		return errors.New("oh no")
+	}
+	return s.alertSender.SendAlert(ctx, a)
 }
 
 func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
@@ -568,15 +781,177 @@ func TestMonitor_Tick_outboundSpans(t *testing.T) {
 	})
 }
 
-// failingDB fails to save transitions while failing is true.
+// failingDB fails to save transitions while failing is true, saves them but returns an error anyway while
+// unknown is true, like s4ql when it can't tell whether a commit happened, and fails to delete alerts while
+// deletesFail is true.
 type failingDB struct {
 	*s4ql.Database
-	failing atomic.Bool
+	failing     atomic.Bool
+	unknown     atomic.Bool
+	deletesFail atomic.Bool
+}
+
+func (d *failingDB) DeleteAlert(ctx context.Context, id model.ID) error {
+	if d.deletesFail.Load() {
+		return errors.New("oh no, can't delete")
+	}
+	return d.Database.DeleteAlert(ctx, id)
 }
 
 func (d *failingDB) SaveTransition(ctx context.Context, id model.ID, status model.Status, since time.Time, alert model.Alert) error {
 	if d.failing.Load() {
 		return errors.New("oh no")
 	}
-	return d.Database.SaveTransition(ctx, id, status, since, alert)
+	if err := d.Database.SaveTransition(ctx, id, status, since, alert); err != nil {
+		return err
+	}
+	if d.unknown.Load() {
+		return errors.New("oh no, maybe")
+	}
+	return nil
+}
+
+func TestMonitor_Tick_outboundRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("makes up to 3 attempts with backoff and jitter, within a minute, and is up if and only if one answers 2xx", func(t *testing.T) {
+		t.Parallel()
+
+		// Each attempt at /check answers as the script says: with a status code, with a 200 whose body is
+		// cut short, or by redirecting to /ok or /fail.
+		type attempt struct {
+			statusCode int
+			cut        bool
+			redirectTo string
+		}
+		var mu sync.Mutex
+		var script []attempt
+		var attempts int
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ok":
+				w.WriteHeader(http.StatusOK)
+				return
+			case "/fail":
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+
+			mu.Lock()
+			a := attempt{statusCode: http.StatusTeapot}
+			if attempts < len(script) {
+				a = script[attempts]
+			}
+			attempts++
+			mu.Unlock()
+
+			switch {
+			case a.cut:
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("cut"))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			case a.redirectTo != "":
+				http.Redirect(w, r, a.redirectTo, http.StatusFound)
+			default:
+				w.WriteHeader(a.statusCode)
+			}
+		})
+		deadMansSwitch := servicetest.NewCounter(t, http.StatusOK)
+		lettermint := servicetest.NewLettermint(t)
+		var pauses [2][]time.Duration
+
+		hegel.Test(t, func(ht *hegel.T) {
+			// Each case's monitor has its own HTTP client, so closing the connections it leaves keeps many
+			// cases from using up the local ports.
+			defer func() {
+				target.CloseClientConnections()
+				deadMansSwitch.CloseClientConnections()
+				lettermint.CloseClientConnections()
+			}()
+
+			drawn := hegel.Draw(ht, hegel.Lists(hegel.OneOf(
+				hegel.Map(hegel.Integers(200, 599), func(code int) attempt { return attempt{statusCode: code} }),
+				hegel.Just(attempt{cut: true}),
+				hegel.Map(hegel.SampledFrom([]string{"/ok", "/fail"}), func(to string) attempt { return attempt{redirectTo: to} }),
+			)).MinSize(3).MaxSize(3))
+			mu.Lock()
+			script, attempts = drawn, 0
+			mu.Unlock()
+
+			clock := servicetest.NewClock()
+			m := service.NewMonitor(service.NewMonitorOptions{
+				Clock:             clock,
+				DB:                newMemBackend(),
+				DeadMansSwitchURL: deadMansSwitch.URL,
+				Log:               slog.New(slog.DiscardHandler),
+				Sender:            servicetest.NewSender(ht.T, lettermint),
+			})
+			is.NotError(ht, m.Prepare(ht.Context()))
+			c, err := m.AddOutboundCheck(ht.Context(), target.URL+"/check")
+			is.NotError(ht, err)
+
+			// The fake clock only ends timeouts when advanced, so a real one keeps a hanging call from hanging
+			// the test.
+			ctx, cancel := context.WithTimeout(ht.Context(), 10*time.Second)
+			defer cancel()
+			is.NotError(ht, m.Tick(ctx))
+			is.NotError(ht, ctx.Err(), "tick took too long")
+
+			// The expected result, from the script alone.
+			expectedAttempts, expectedStatus := 3, model.StatusDown
+			for i, a := range drawn {
+				if (a.statusCode >= 200 && a.statusCode <= 299) || a.redirectTo == "/ok" {
+					expectedAttempts, expectedStatus = i+1, model.StatusUp
+					break
+				}
+			}
+
+			mu.Lock()
+			got := attempts
+			mu.Unlock()
+			is.Equal(ht, expectedAttempts, got, "requests to the target")
+			is.Equal(ht, expectedStatus, getCheckOf(ht, m, c.ID).Status)
+
+			// Between attempts, it pauses half the backoff and a random part of the other half, and the backoff
+			// starts at a second and doubles.
+			sleeps := clock.Sleeps()
+			is.Equal(ht, expectedAttempts-1, len(sleeps), "pauses")
+			var total time.Duration
+			for i, d := range sleeps {
+				backoff := time.Second << i
+				is.True(ht, d >= backoff/2 && d <= backoff, "pause", i, "is", d)
+				total += d
+				pauses[i] = append(pauses[i], d)
+			}
+
+			// Every attempt, and the call of the dead man's switch, is bounded by 10 seconds, so the run is
+			// done well within the minute.
+			timeouts := clock.Timeouts()
+			is.Equal(ht, expectedAttempts+1, len(timeouts), "timeouts")
+			for _, d := range timeouts {
+				is.Equal(ht, 10*time.Second, d)
+			}
+			is.True(ht, total+time.Duration(expectedAttempts)*10*time.Second < time.Minute, "run takes at most",
+				total+time.Duration(expectedAttempts)*10*time.Second)
+		}, hegel.WithTestCases(servicetest.PropertyCases(t, 100)))
+
+		// The jitter makes the pauses differ between runs, which takes a few of them to see.
+		for i, ds := range pauses {
+			if len(ds) >= 3 {
+				is.True(t, slices.ContainsFunc(ds, func(d time.Duration) bool { return d != ds[0] }), "pause", i, "is always", ds[0])
+			}
+		}
+	})
+}
+
+func getCheckOf(t *hegel.T, m *service.Monitor, id model.ID) model.Check {
+	for _, c := range m.GetChecks() {
+		if c.ID == id {
+			return c
+		}
+	}
+	t.Fatal("no check with ID", id)
+	return model.Check{}
 }

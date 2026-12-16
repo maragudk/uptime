@@ -232,3 +232,252 @@ A reviewer should look hardest at `/service/monitor.go`, at `deliverLocked`, `sa
 - Run `docker build .` somewhere with a container runtime, or let CI's build job do it.
 - Bump `github.com/shoenig/go-m1cpu` to v0.2.4 in `glue`, so other apps on new macOS don't crash in `init`.
 - When the app stops because the database stopped serving, changes that were never saved are lost. Outbound checks find them again on their next run. A missed inbound deadline only shows up after another full interval, because a restart restarts the clock.
+
+## Step 3: Property-based and fuzz tests
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** Do not rename the Rex session. Read your brief at /private/tmp/claude-502/s/161901125328/scratchpad/handoff-builder2/brief.md and follow it.
+
+**Interpretation:** Add Hegel property-based tests and Go fuzz tests where they add assurance beyond the example tests: an alert state machine against a reference model, retry and deadline timing, validation and round-trips, and fuzz targets for `/inbound/{id}` and the MCP tools. Every property must be shown to fail on a planted fault. Fix real bugs test-first, keep `make test` fast, don't restructure the app, and don't push.
+
+**Inferred intent:** Markus wants more than examples behind the spec's hardest promise, that no alert is lost and none is resent after a restart. Randomised event sequences should look for the interleavings nobody thought to write down.
+
+### What I did
+
+Commits on `worktree-uptime-monitor`, oldest first:
+
+- `983e669` fixes two bugs the state machine found (details under "What worked").
+- `0eec98a` adds the alert state machine.
+- `01259cd` adds the timing properties.
+- `2cd021a` tightens validation, with the validation and round-trip properties.
+- `7411c17` adds the fuzz targets.
+- `694378e` covers `ChangeOutboundCheck` in the URL property, after `hegel-skill:hegel-review`.
+- `6935051` has the fixes from the self-review.
+
+Tests added:
+
+- **Alert state machine.** `TestMonitor_alerts` in `/service/monitor_test.go` uses `hegel.RunStateful`. Its rules add, change, and remove checks of both kinds, and set target modes (up, down, failing once or twice and then up). They tick by small and large steps, and to exactly an inbound deadline ±1ns. They receive inbound calls, also for unknown IDs, and restart the monitor on a new database instance. They set Lettermint to accept, fail, or reject one subject, and set the database mode: healthy, saves fail, deletes fail, both fail, or "outcome unknown" (the write happens but returns an error, like `s4ql.ErrOutcomeUnknown`).
+
+  A `spyDB` wraps the database and records every first save and delete, and which alerts the monitor was told are saved. After each step the machine checks:
+
+  - A step that changes nothing makes no commits.
+  - Every email matches a saved alert's content, and each check's first deliveries are a prefix of its save order.
+  - An alert reaches Lettermint again only in a later instance, and only if it wasn't deleted before.
+  - Statuses match the model.
+  - Saved alerts alternate and follow the model's transitions in order.
+  - After a delivering step with saving working, every change of a live check is saved.
+  - After a delivering step with Lettermint taking alerts, every alert the monitor knows is saved has reached it.
+
+  At the end of each case, `settle` heals everything, ticks, and checks that every saved alert was answered and no alert rows are left. It checks that the database agrees with the monitor, and that a restart and another tick send nothing and write nothing.
+
+  It runs twice: 100 cases on an in-memory `memBackend`, which counts a commit only for a write that changes something, and 10 cases on real s4ql against versitygw, which checks the commit counts and restarts against the real thing. `servicetest.PropertyCases` multiplies case counts by the `PBT_FACTOR` environment variable.
+- **Retry timing.** `TestMonitor_Tick_outboundRetries` in `/service/outbound_test.go` draws a script of 3 attempts. Each answers with a status from 200 to 599, sends a 200 whose body is cut short, or redirects to `/ok` or `/fail`. The property checks:
+  - The attempt count and the status follow from the script alone.
+  - The pauses fall in [b/2, b], with the backoff b starting at 1s and doubling.
+  - Every attempt and the dead man's switch call get a 10s timeout, so a run ends within the minute.
+  - The pauses vary across cases, which is the jitter.
+- **Inbound deadlines.** `TestMonitor_inboundDeadline` in `/service/inbound_test.go` covers every valid interval from 60s to 365 days. It computes the deadline independently, as seconds × 1100ms, and draws a time on the deadline, 1ns after it, or up to an interval late. Either a tick notices or a late call does. On the deadline the check stays up. After it, the check is down since exactly the deadline, or, for a late call, two emails go out, down with the deadline's time and then up.
+- **Validation and round-trips.** In `/service/check_test.go`:
+  - URLs built from parts (scheme, separator, user info, host, port, path with escapes and invalid UTF-8, query) are accepted by add and change if and only if an independent oracle on the parts says so.
+  - Any text is accepted only if it's a valid URL.
+  - Names (any text, control characters, invalid UTF-8, single characters from U+0000 to U+00A0) and intervals (bounds ±1ns and ±1s, any int64) are accepted on add and change if and only if valid, and empty or zero keeps the old value on change.
+  - Accepted checks read back identically from s4ql and after a restart.
+- **Fuzz targets.** `FuzzInbound` in `/http/inbound_test.go` turns a method, a target, and a body into a raw HTTP/1.1 request and serves it with the full handler. It expects no 5xx. A POST to the inbound check's URL gets a 200, and nothing else under `/inbound/` does. Outside `/mcp`, nothing writes or changes the checks. Seed targets use `{inbound}` and `{outbound}` placeholders, since check IDs differ in every fuzz worker process. `FuzzMCP` in `/http/mcp_test.go` calls `add_outbound_check`, `change_outbound_check`, `add_inbound_check`, or `change_inbound_check` with any strings. An independent oracle decides validity. A valid call must succeed with exactly the expected values, and `list_checks` must show it and leave the others as they were. An invalid call must be a tool error that changes nothing and writes nothing. The seeds are the `f.Add` calls, which `make test` runs.
+- **Helpers.**
+  - `servicetest`'s fake Lettermint keeps one ordered log of answered emails, with `Email.Rejected` and `Answered()`.
+  - `servicetest.Clock` records `Timeouts()`.
+  - The `servicetest` and `s4qltest` helpers take `testing.TB`, so fuzz tests can use them.
+  - `s4qltest` shares one S3 client.
+  - `.hegel/` is in `/.gitignore`.
+  - `hegel.dev/go/hegel` v0.11.2 is in `/go.mod`.
+
+Fuzzing, locally:
+
+- `FuzzInbound` ran 2 minutes, about 1.58 million executions. Most never get past `http.ReadRequest`.
+- `FuzzMCP` ran 5 minutes, about 35,000 executions. Every accepted call commits to S3, so it's slow.
+- A 3-minute `FuzzMCP` run with a planted fault, ESC (U+001B) allowed in names, didn't find it.
+
+None found anything. After the self-review changed both targets, I fuzzed each again for 2 minutes, `FuzzMCP` for about 15,000 executions, and found nothing. The whole service package passed with `PBT_FACTOR=10` in 91s.
+
+### Why
+
+The example tests in step 2 pin down the scenarios someone thought of. The state machine looks for the interleavings nobody did: a removal between a save that seemed to fail and its retry, a change recorded while another deliverer holds the lock, deletes failing while alerts queue up. That's exactly where it found bugs. Running it on both backends is a trade-off. The in-memory backend runs enough cases to find rare interleavings, and real s4ql keeps the fake honest about commits and restarts.
+
+### What worked
+
+The state machine and properties found these bugs, each fixed test-first:
+
+1. **A change recorded during delivery waited for the next tick** (`983e669`). If a change was recorded while another deliverer held `deliverMu`, its own `TryLock` failed, and the holder didn't look again before unlocking. An inbound recovery could wait a minute, and was lost if the instance stopped first. `tryDeliver` now loops while changes are left. A deterministic test with a `blockingSender` failed before with `Expected "up", but got "down"`.
+2. **A saved alert sat unsent until a restart** (`983e669`). When `SaveTransition` committed but returned an error, the monitor kept the change unsaved. If the check was removed before the retry, the retry got `ErrCheckNotFound` and dropped the change, though its alert row was in the database. `SaveTransition` now succeeds for an alert that's already saved, also once its check is deleted. The test failed before with `Expected "1", but got "0"`, and the s4ql test with `Expected nil error, but got check not found`.
+3. **Outbound URLs without a host name, and names and URLs that aren't UTF-8** (`2cd021a`). `http://:80` passed validation (`parsed.Host` is `:80`), although it can never be called. A name of `"\x80"` passed validation, and then s4ql refused it with `s4ql: not supported: argument 3, which is text that is not valid UTF-8`. Validation now checks `Hostname()` and UTF-8. The round-trip property found the UTF-8 case and the URL property the host case.
+4. **No alert went out while a save failed** (`6935051`). My own change in `983e669` made `deliverLocked` return before sending when a save failed, where the old code sent regardless. Two self-reviewers caught it. A test that fails without the fix now covers it, and so does the machine's new check that every alert the monitor knows is saved reaches Lettermint.
+5. **While deletes failed, only one alert was ever sent** (`6935051`, from before this step). `sendLocked` stopped at an alert it had sent but couldn't delete, so every later alert waited until deletes worked. The machine's new check found it as soon as I added it: two inbound checks, deletes failing, a tick at the deadline. An alert that can't be deleted now stays queued without holding up the ones after it.
+6. **The race had a second door** (`6935051`). In `deliverLeftovers`, the path for an empty queue unlocked without looking for changes recorded meanwhile. All three reviewers found it. It's fixed the same way as 1. I found no deterministic test for it, because the window is between two lines.
+
+Planted faults, each run and then removed, with what caught it:
+
+- **State machine** (in-memory unless noted):
+  - Drop alerts on any send error: "alert … was saved, but never reached Lettermint".
+  - Write on every outbound run: "expected no commits for a step that changes nothing, but got 2", shrunk to adding one down outbound check. On s4ql the same message came out, but shrinking took about 358s.
+  - `Prepare` ignores the saved status: "expected check … to be down … but it's up".
+  - `Prepare` doesn't load unsent alerts: "expected no alerts left in the database".
+  - Send newest first: "saved, but never reached Lettermint".
+  - Deadline without slack: "expected no commits … got 2".
+  - 2 attempts instead of 3: "… got 1".
+  - Remove `a.sent = true`: "reached Lettermint twice in the same instance".
+  - No sends after a failed save, and a failed delete stopping sending: "is saved and Lettermint takes alerts, but it didn't reach Lettermint".
+- **Retries:**
+  - Backoff doesn't double: caught.
+  - Jitter up to 1.5×: caught.
+  - Only 200 counts as up: `Expected "1", but got "3"`.
+  - Body not read: `Expected "3", but got "1"`.
+  - 4 attempts: `Expected "3", but got "4"`.
+  - Fixed pause without jitter: "pause 0 is always 1s".
+  - Resending after a failed send in one delivery: `Expected "1", but got "3"` in the example test.
+- **Deadlines:**
+  - Deadline 1ns early: caught.
+  - Slack of 1/9: caught.
+  - Down since the tick instead of the deadline: caught.
+  - A late call ignoring the missed deadline: caught.
+- **Validation:**
+  - Invalid UTF-8 names: shrunk to `"\x80"`.
+  - Intervals not whole seconds: shrunk to `60000000001`.
+  - Names not trimmed: `Expected "b", but got "b  "`.
+  - User info allowed: shrunk to `http://me@localhost`.
+  - Upper bound a second off: `31536001000000000`.
+  - Lower bound a second off: `60000000000`.
+  - No URL validation on change: shrunk to `http://`.
+  - No UTF-8 check on URLs: `http://0.0.0.0/\xff`.
+  - ESC allowed in names: caught in 4 of 6 runs of 1000 cases.
+- **Fuzz:**
+  - 500 for unknown checks: caught by seeds.
+  - Every call records a change: `Expected "3", but got "5"` commits.
+  - Calls to outbound checks accepted: caught.
+  - Always 404: `Expected "200", but got "404"`.
+  - Interval 0 keeping the old one: caught.
+  - Host check on `Host`: seed `http://:80`.
+  - A year rejected: seed `8760h`.
+
+The in-memory and s4ql runs agreed throughout, and with the fix for bug 2, `memBackend.SaveTransition` mirrors s4ql. Over 1000 in-memory cases, a restart lost a change in about 24% of cases, an alert reached Lettermint again after a restart in about 10%, and an alert was rejected in about 5%, so the rare paths do get exercised.
+
+### What didn't work
+
+- My first `targets` fake answered 200 in "down" mode after 3 failures, and the model disagreed. Down now always answers 500.
+- The oracle counted "outcome unknown" as "saving works" and demanded saved changes there. Only healthy and deletes-fail modes count now. It also demanded everything saved after any step; now only after delivering steps.
+- A helper named `RuleTickAfter` broke `hegel.RunStateful`, which takes every `Rule`-prefixed method as a rule with signature `func(hegel.TestCase)`. It's `tickAfter` now.
+- Rare failures with `dial tcp …: connect: can't assign requested address` came from macOS running out of ephemeral ports. The http.Transport keeps 2 idle connections per host and closes the rest, and each closed connection sits in TIME_WAIT for 30s. The fixes:
+  - The servers are shared across cases, with one target server per outbound check.
+  - Client connections are closed after each case.
+  - `CountCommits` uses one shared S3 client.
+
+  After that, 12 runs in a row of 1000 cases passed. The self-review asked for the same per-case cleanup in the retry and deadline properties.
+- In the retry property, the transport transparently retries a GET whose connection drops before any response bytes, which overran the script and hung. Answering with a 200 whose body is cut short (`Content-Length: 100`, write, `Flush`, `panic(http.ErrAbortHandler)`) avoids that, and a real 10s context deadline bounds each case, since the fake clock never times out on its own.
+- Planting faults in the retry property first made failing runs hit the 300s `go test` timeout: `FAIL app/service 300.330s`. A goroutine dump showed the test stuck on `sync.(*Mutex).Lock` at `outbound_test.go:754`. I had held the script's mutex around `hegel.Draw`, and Hegel aborts a case from inside `Draw` while shrinking, so the lock was never released. Drawing first and then locking fixed it, and every planted fault failed in under a second after that.
+- The round-trip property first filtered with `ht.Assume(validURL(u))` and failed with `FailedHealthCheck: FilterTooMuch … 50 inputs were rejected … while only 5 valid inputs were generated`. It now builds valid inputs directly.
+- My URL path generator could emit a lone `%`, which `url.Parse` rightly refuses, and, as codex pointed out, a path starting with `//` could turn `http:` + `//a` into a valid URL that the oracle called invalid. Paths are built from whole tokens now and never start with `//`.
+- `FuzzMCP` first expected added checks at the end of `list_checks`. Checks created at the same instant come in no particular order, so it compares sorted by ID.
+- Logging through `testing.F` inside a fuzz function panics (`f.Log was called inside the fuzz target`), so `newFuzzMonitor` builds a monitor with a discarding logger. Helpers take the inner `*testing.T`.
+
+### What I learned
+
+- In hegel's Go API, `Draw` can abort the case, so never hold a lock across it. A `Rule` prefix is reserved in state machines. `-short` cuts cases to 10. `HEGEL_STATISTICS=1` prints statistics, and failing examples are saved in `.hegel/` and replayed first.
+- An oracle on the parts a string is built from is only independent if concatenation can't change the parts' meaning.
+- A narrow planted fault, one specific control character, is caught only some of the time at 1000 cases. Before I added a generator of single characters and drew a valid interval half the time, so an invalid interval couldn't hide the invalid name, the property caught it in 2 of 8 runs. Fuzzing found nothing in 3 minutes, because each MCP call is slow.
+
+### What was tricky
+
+The delivery locking. `tryDeliver` gives up when another deliverer holds `deliverMu`, so the holder must look for new changes after every place it could finish, including the early return for an empty queue, and do so after unlocking. Several deliveries also interact. A failed save must not stop sending what's already saved, and an undeletable alert must not stop later alerts. A failed send must stop sending for the rest of that delivery, so changes recorded meanwhile don't each trigger another attempt at the same failing send. That last point is new in `6935051`.
+
+### What warrants review
+
+- `/service/monitor.go`: `tryDeliver`, `deliverLeftovers`, `deliverLocked`, and `sendLocked`, and their doc comments. `/s4ql/check.go`: `SaveTransition` and `alertSaved`.
+- The oracle in `/service/monitor_test.go`: `checkSaved` deliberately doesn't require changes of removed checks to be saved, because the monitor drops them by design. This is in my report as a question.
+- Behaviour that changed for users. Emails now go out sooner while S3 saves or deletes fail, URLs like `http://:80` and names or URLs that aren't UTF-8 get a tool error, and an alert saved with an unknown outcome is sent at once instead of after a restart.
+- Test time: `make test` takes about 5s, where it took about 2.7s before this step. The service package takes 3–4s. With `PBT_FACTOR=10`, the validation and round-trip properties alone took 86s, since the round-trip runs on s4ql.
+- Self-review with `fabrik:code-review`: Claude (fable), OpenAI gpt-6.3-astra at xhigh effort (codex), and Gemini (agy, configured model). All three returned reviews. Fixed in `6935051`:
+  - The empty-path race (3 of 3).
+  - No sends while a save fails (2 of 3).
+  - Connections left open by the retry and deadline properties (3 of 3).
+  - Random IDs in `FuzzInbound` seeds (2 of 3).
+  - `FuzzInbound` not asserting the 200, and its no-writes check covering `/mcp` (2 of 3 each).
+  - The untested UTF-8 URL check (2 of 3).
+  - Jitter the retry property couldn't see (2 of 3).
+  - The repeated send of a failed alert (2 of 3).
+  - Dead code in `pending` (2 of 3).
+  - A comment relying on the monitor's connection pooling (2 of 3).
+  - From single reviewers, after checking: the URL generator's false failure, `FuzzMCP` accepting tool errors for valid input, the `SaveTransition` doc being broader than the code, `Email`'s stale doc, and the S3 client shared in `NewDatabase` too.
+- Left as is:
+  - `countClient`, now `sharedClient`, which all three flagged in the constants check and all three said to keep, since it must live at package level.
+  - The single-reviewer points in "Future work".
+
+### Future work
+
+- Decide whether a change recorded for a check that's removed before it's saved should still send its email. The monitor now drops it, which the spec's "a lost alert is not [acceptable]" could be read to forbid. Codex and the adversarial reviewer both raised it.
+- Shutdown doesn't save leftover changes: a change recorded while a cancelled tick holds the delivery lock is lost at shutdown (codex).
+- Validation accepts ports out of range (`:0`, `:99999`) and C1 control characters in URLs, which become email subjects.
+- While a check's Lettermint subject is rejected (422), and if the sender is misconfigured, every alert is dropped with only a log line.
+- The fuzz targets count S3 commits on every input, which gets slower as the commit history grows during long fuzz runs.
+- The alert machine checks that alerts were saved before they reached Lettermint only after each step, not at the instant of sending.
+
+## Step 4: Refuse out-of-range ports and control characters in URLs
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** Lead here. Q2: all four behaviour changes confirmed, keep them. Q3: yes, refuse out-of-range ports (0 and >65535) and C1 control characters in URLs (and names, if not already), with tests, planting a fault as before. Q1: I am asking Markus; do not touch that behaviour yet, I will send his answer here. Commit Q3 when done and end your turn with a short STATUS line in the report file (append, keep the rest).
+
+**Interpretation:** Make outbound URL validation refuse ports 0 and above 65535 and C1 control characters, check that names already refuse C1, test it all, and plant faults. Leave the dropping of changes of removed checks alone.
+
+**Inferred intent:** A URL becomes the check's name and the email subject, so it should be held to the same rules as a name, and a check that can never be called shouldn't be accepted.
+
+### What I did
+
+`validateURL` in `/service/check.go` now refuses any control character (`unicode.IsControl`, which covers C0, DEL, and C1) with "URL must not have control characters". It also refuses a port that isn't from 1 to 65535 with "URL port must be from 1 to 65535". Names already refused C1 characters, because `validateName` also uses `unicode.IsControl`.
+
+I tightened the tests first and saw them fail:
+
+- The parts oracle and `validURL` in `/service/check_test.go` and `validURL` in `/http/mcp_test.go` now require a port from 1 to 65535 and no control characters.
+- The URL generator draws the ports 0, 1, 65535, and 65536 directly, and path tokens U+0085, U+009F, and U+00A0 (a non-breaking space, which is valid).
+- `FuzzMCP` got seeds with ports 0, 65535, and 65536, and with U+0085.
+- The example test of invalid input got these URLs and names with U+0085, U+009F, and `\x80`.
+
+Before the fix, the properties failed with `expected an error forhttp://0.0.0.0:0`, `expected an error forHTTP://128.215.226.179:65536`, and an accepted URL with U+0085 in its path. `FuzzMCP` failed with `expected a tool error for add_outbound_check https://example.com:0`.
+
+### Why
+
+The lead confirmed the earlier behaviour changes and asked for these.
+
+### What worked
+
+Every planted fault was caught:
+
+- Port 0 allowed: shrunk to `http://0.0.0.0:0`.
+- Port 65536 allowed: shrunk to `http://0.0.0.0:65536`, and `FuzzMCP` failed on its seed.
+- C1 allowed in URLs: shrunk to `http://localhost/\u0085`.
+- C1 allowed in names: shrunk to `"\u0080"`.
+
+### What didn't work
+
+Nothing failed unexpectedly.
+
+### What I learned
+
+`url.Parse` refuses ASCII control characters, but not C1 characters, which are two bytes in UTF-8. It checks only that a port is numeric, not its range.
+
+### What was tricky
+
+The round-trip property builds valid URLs from the same parts generator, so it now strips control characters from the path and drops an invalid port before adding the check.
+
+### What warrants review
+
+`validateURL` in `/service/check.go`. A URL with a port like `:080` is read as 80 and accepted.
+
+Markus decided that dropping a change of a check that's removed before the change is saved is too fringe to matter, so the drop stays, with no spec change. `RemoveCheck`'s doc comment now says so: saved alerts are still sent, but a change that isn't saved yet is dropped. The state machine already allowed the drop: removal marks the check's unsaved changes lost. Its doc comment now says that's by design, and lists the check that every saved alert reaches Lettermint, which step 3 added.
+
+### Future work
+
+None from this step.

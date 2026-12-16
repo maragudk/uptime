@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +29,7 @@ type Env struct {
 }
 
 // NewEnv for testing.
-func NewEnv(t *testing.T) *Env {
+func NewEnv(t testing.TB) *Env {
 	t.Helper()
 
 	e := &Env{
@@ -42,14 +44,14 @@ func NewEnv(t *testing.T) *Env {
 
 // Restart the monitor: close its database instance, and prepare a new monitor on a new instance of the
 // same database. The clock, the fake Lettermint, and the fake dead man's switch stay.
-func (e *Env) Restart(t *testing.T) {
+func (e *Env) Restart(t testing.TB) {
 	t.Helper()
 
 	e.DB = s4qltest.Restart(t, e.DB)
 	e.Monitor = e.newMonitor(t)
 }
 
-func (e *Env) newMonitor(t *testing.T) *service.Monitor {
+func (e *Env) newMonitor(t testing.TB) *service.Monitor {
 	t.Helper()
 
 	m := NewMonitor(t, e.DB, e.Clock, e.Lettermint, e.DeadMansSwitch.URL)
@@ -60,7 +62,7 @@ func (e *Env) newMonitor(t *testing.T) *service.Monitor {
 }
 
 // NewMonitor for testing, with a logger of its own, which isn't prepared.
-func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
+func NewMonitor(t testing.TB, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
 	t.Helper()
 
 	return service.NewMonitor(service.NewMonitorOptions{
@@ -72,13 +74,29 @@ func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lette
 	})
 }
 
+// PropertyCases to run in a property-based test whose default is n: n times the whole number in the
+// environment variable PBT_FACTOR, if it's set, for longer runs.
+func PropertyCases(t testing.TB, n int) int {
+	t.Helper()
+
+	v := os.Getenv("PBT_FACTOR")
+	if v == "" {
+		return n
+	}
+	factor, err := strconv.Atoi(v)
+	if err != nil || factor < 1 {
+		t.Fatal("PBT_FACTOR must be a whole number of at least 1, but is", v)
+	}
+	return n * factor
+}
+
 // NewLogger which logs through the given test.
-func NewLogger(t *testing.T) *slog.Logger {
+func NewLogger(t testing.TB) *slog.Logger {
 	return slog.New(slog.NewTextHandler(&testWriter{t: t}, nil))
 }
 
 // NewSender of alerts to the given fake Lettermint.
-func NewSender(t *testing.T, lettermint *Lettermint) *service.Lettermint {
+func NewSender(t testing.TB, lettermint *Lettermint) *service.Lettermint {
 	t.Helper()
 
 	sender, err := service.NewLettermint(service.NewLettermintOptions{
@@ -96,7 +114,7 @@ func NewSender(t *testing.T, lettermint *Lettermint) *service.Lettermint {
 // testWriter logs through the test it belongs to, so the monitor says what it did under the test that
 // ran it and stays quiet unless that test fails.
 type testWriter struct {
-	t *testing.T
+	t testing.TB
 }
 
 func (t *testWriter) Write(p []byte) (n int, err error) {
@@ -107,10 +125,11 @@ func (t *testWriter) Write(p []byte) (n int, err error) {
 // Clock which is fake: time moves only with [Clock.Advance], sleeping returns at once without moving
 // it, and a timeout is done only when the clock is advanced to its deadline.
 type Clock struct {
-	mu       sync.Mutex
-	now      time.Time
-	sleeps   []time.Duration
-	timeouts []timeout
+	mu        sync.Mutex
+	now       time.Time
+	sleeps    []time.Duration
+	timeouts  []timeout
+	durations []time.Duration
 }
 
 type timeout struct {
@@ -150,7 +169,15 @@ func (c *Clock) WithTimeout(ctx context.Context, d time.Duration) (context.Conte
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.timeouts = append(c.timeouts, timeout{deadline: c.now.Add(d), cancel: cancel})
+	c.durations = append(c.durations, d)
 	return ctx, cancel
+}
+
+// Timeouts given out so far, as their durations.
+func (c *Clock) Timeouts() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.durations...)
 }
 
 // Advance the clock, ending the timeouts whose deadline it reaches.
@@ -181,7 +208,7 @@ type Counter struct {
 }
 
 // NewCounter answering with the given status code. It's closed when the test ends.
-func NewCounter(t *testing.T, statusCode int) *Counter {
+func NewCounter(t testing.TB, statusCode int) *Counter {
 	t.Helper()
 
 	c := &Counter{statusCode: statusCode}
@@ -210,27 +237,31 @@ func (c *Counter) SetStatusCode(statusCode int) {
 	c.statusCode = statusCode
 }
 
-// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts.
+// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, and those it
+// rejects.
 type Lettermint struct {
 	*httptest.Server
 	mu        sync.Mutex
+	answered  []Email
 	attempts  int
-	emails    []Email
 	failing   bool
 	rejecting string
 }
 
-// Email accepted by the fake [Lettermint].
+// Email answered by the fake [Lettermint], which accepted or rejected it.
 type Email struct {
 	From           string
 	To             []string
 	Subject        string
 	Text           string
 	IdempotencyKey string
+
+	// Rejected is true for an email the fake answered with 422 Unprocessable Entity.
+	Rejected bool
 }
 
 // NewLettermint fake. It's closed when the test ends.
-func NewLettermint(t *testing.T) *Lettermint {
+func NewLettermint(t testing.TB) *Lettermint {
 	t.Helper()
 
 	l := &Lettermint{}
@@ -256,12 +287,15 @@ func NewLettermint(t *testing.T) *Lettermint {
 			return
 		}
 
+		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
+
 		if l.rejecting != "" && e.Subject == l.rejecting {
+			e.Rejected = true
+			l.answered = append(l.answered, e)
 			http.Error(w, `{"message":"The subject is invalid.","errors":{"subject":["The subject is invalid."]}}`, http.StatusUnprocessableEntity)
 			return
 		}
-		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
-		l.emails = append(l.emails, e)
+		l.answered = append(l.answered, e)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -275,7 +309,21 @@ func NewLettermint(t *testing.T) *Lettermint {
 func (l *Lettermint) Emails() []Email {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]Email(nil), l.emails...)
+
+	var emails []Email
+	for _, e := range l.answered {
+		if !e.Rejected {
+			emails = append(emails, e)
+		}
+	}
+	return emails
+}
+
+// Answered emails so far, accepted or rejected, in the order they arrived.
+func (l *Lettermint) Answered() []Email {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Email(nil), l.answered...)
 }
 
 // Attempts to send an email so far, accepted or not.

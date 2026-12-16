@@ -17,7 +17,7 @@ import (
 )
 
 // newServer for the monitor of the env, served by a test server.
-func newServer(t *testing.T, e *servicetest.Env) *httptest.Server {
+func newServer(t testing.TB, e *servicetest.Env) *httptest.Server {
 	t.Helper()
 
 	s := httptest.NewServer(apphttp.NewServer(apphttp.NewServerOptions{Monitor: e.Monitor}).Handler())

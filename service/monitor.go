@@ -284,52 +284,64 @@ func (m *Monitor) changeLocked(ctx context.Context, st *checkState, status model
 // tryDeliver with [Monitor.deliverLocked], unless another deliverer is busy, which then delivers this
 // change too, or the next tick does.
 func (m *Monitor) tryDeliver(ctx context.Context) {
-	if !m.deliverMu.TryLock() {
-		return
-	}
-	defer m.deliverMu.Unlock()
+	for m.deliverMu.TryLock() {
+		saved := m.deliverLocked(ctx)
+		m.deliverMu.Unlock()
 
-	m.deliverLocked(ctx)
+		// A change recorded while delivering, whose deliverer found deliverMu held, is still unsaved. Saving
+		// it now keeps it from waiting for the next tick, and from being lost if the instance stops before.
+		if !saved || !m.hasUnsaved() {
+			return
+		}
+	}
+}
+
+// hasUnsaved changes queued.
+func (m *Monitor) hasUnsaved() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.unsaved) > 0
 }
 
 // deliverLeftovers of earlier attempts, and changes no deliverer has picked up, in a span of their own if
 // there are any.
 func (m *Monitor) deliverLeftovers(ctx context.Context) {
 	m.deliverMu.Lock()
-	defer m.deliverMu.Unlock()
 
 	m.mu.Lock()
 	empty := len(m.unsaved) == 0 && len(m.unsent) == 0
 	m.mu.Unlock()
-	if empty {
-		return
+
+	saved := true
+	if !empty {
+		var span trace.Span
+		ctx, span = m.tracer.Start(ctx, "uptime.deliver_alerts", trace.WithNewRoot())
+		defer span.End()
+		saved = m.deliverLocked(ctx)
 	}
+	m.deliverMu.Unlock()
 
-	ctx, span := m.tracer.Start(ctx, "uptime.deliver_alerts", trace.WithNewRoot())
-	defer span.End()
-
-	m.deliverLocked(ctx)
+	// A change recorded meanwhile, whose deliverer found deliverMu held, is still unsaved.
+	if saved && m.hasUnsaved() {
+		m.tryDeliver(ctx)
+	}
 }
 
-// deliverLocked the queued changes by saving them with their alerts, and then sends the alerts and deletes
-// them once sent, oldest first. Saving stops at the first change that can't be saved, and sending at the
-// first alert that can't be sent, so everything happens in order; what's left is tried again on the next
-// tick. An alert that was sent but couldn't be deleted isn't sent again, and an alert that can never be
-// sent is dropped. Requires deliverMu to be held.
-func (m *Monitor) deliverLocked(ctx context.Context) {
+// deliverLocked the queued changes by saving them with their alerts, and then sends the saved alerts and
+// deletes them once sent, oldest first. Saving stops at the first change that can't be saved, and sending at
+// the first alert that can't be sent, so everything happens in order. Changes recorded while sending are
+// saved too, but once an alert can't be sent, no other is sent until the next delivery. An alert that was
+// sent but couldn't be deleted isn't sent again, and an alert that can never be sent is dropped. It returns
+// whether every change was saved. Requires deliverMu to be held.
+func (m *Monitor) deliverLocked(ctx context.Context) bool {
+	sending := true
 	for {
 		saved := m.saveLocked(ctx)
-		sent := m.sendLocked(ctx)
-		if !saved || !sent {
-			return
+		if sending {
+			sending = m.sendLocked(ctx)
 		}
-
-		// Changes recorded while sending are delivered too, since their deliverers didn't get to.
-		m.mu.Lock()
-		done := len(m.unsaved) == 0
-		m.mu.Unlock()
-		if done {
-			return
+		if !saved || !m.hasUnsaved() {
+			return saved
 		}
 	}
 }
@@ -368,15 +380,16 @@ func (m *Monitor) saveLocked(ctx context.Context) bool {
 }
 
 // sendLocked the saved alerts, oldest first, deleting each once sent, and returns whether all were sent.
-// Requires deliverMu to be held.
+// Sending stops at the first alert that can't be sent. An alert that was sent but can't be deleted stays
+// queued, without holding up the ones after it. Requires deliverMu to be held.
 func (m *Monitor) sendLocked(ctx context.Context) bool {
-	for {
+	for i := 0; ; {
 		m.mu.Lock()
-		if len(m.unsent) == 0 {
+		if i == len(m.unsent) {
 			m.mu.Unlock()
 			return true
 		}
-		a := m.unsent[0]
+		a := m.unsent[i]
 		m.mu.Unlock()
 
 		if !a.sent {
@@ -394,11 +407,12 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 
 		if err := m.db.DeleteAlert(ctx, a.ID); err != nil {
 			m.log.Error("Error deleting sent alert, trying again next tick", "alert_id", a.ID, "error", err)
-			return false
+			i++
+			continue
 		}
 
 		m.mu.Lock()
-		m.unsent = m.unsent[1:]
+		m.unsent = slices.Delete(m.unsent, i, i+1)
 		m.mu.Unlock()
 	}
 }
