@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"math"
@@ -228,17 +229,29 @@ func newMemMonitor(t *hegel.T) *service.Monitor {
 func TestMonitor_checkValidation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("accepts a URL if and only if it's an absolute http or https URL with a host name and without user info", func(t *testing.T) {
+	t.Run("adds or changes to a URL if and only if it's an absolute http or https URL with a host name and without user info", func(t *testing.T) {
 		t.Parallel()
 
 		hegel.Test(t, func(ht *hegel.T) {
 			p := hegel.Draw(ht, urlFromParts())
+			change := hegel.Draw(ht, hegel.Booleans())
 			m := newMemMonitor(ht)
 
-			c, err := m.AddOutboundCheck(ht.Context(), p.String())
+			var before []model.Check
+			add := m.AddOutboundCheck
+			if change {
+				existing, err := m.AddOutboundCheck(ht.Context(), "https://example.com")
+				is.NotError(ht, err)
+				before = []model.Check{existing}
+				add = func(ctx context.Context, u string) (model.Check, error) {
+					return m.ChangeOutboundCheck(ctx, existing.ID, u)
+				}
+			}
+
+			c, err := add(ht.Context(), p.String())
 			if !p.valid() {
 				is.True(ht, err != nil, "expected an error for", p.String())
-				is.Equal(ht, 0, len(m.GetChecks()))
+				is.EqualSlice(ht, before, m.GetChecks())
 				return
 			}
 			is.NotError(ht, err)
@@ -251,7 +264,7 @@ func TestMonitor_checkValidation(t *testing.T) {
 		t.Parallel()
 
 		hegel.Test(t, func(ht *hegel.T) {
-			u := hegel.Draw(ht, hegel.OneOf(hegel.Text().MaxSize(40), hegel.Map(urlFromParts(), urlParts.String)))
+			u := hegel.Draw(ht, hegel.OneOf(hegel.Text().MaxSize(100), hegel.Map(urlFromParts(), urlParts.String)))
 			m := newMemMonitor(ht)
 
 			_, err := m.AddOutboundCheck(ht.Context(), u)
@@ -334,7 +347,7 @@ func TestMonitor_checkRoundTrip(t *testing.T) {
 				p.host = hegel.Draw(ht, hegel.Domains().MaxLength(50))
 				c, err = e.Monitor.AddOutboundCheck(ht.Context(), p.String())
 			} else {
-				name := hegel.Draw(ht, hegel.Text().ExcludeCategories([]string{"Cc", "Cs"}).MinSize(1).MaxSize(30))
+				name := hegel.Draw(ht, hegel.Text().ExcludeCategories([]string{"Cc", "Cs"}).MinSize(1).MaxSize(200))
 				ht.Assume(strings.TrimSpace(name) != "")
 				interval := time.Duration(hegel.Draw(ht, hegel.Integers(int64(60), int64(365*24*60*60)))) * time.Second
 				c, err = e.Monitor.AddInboundCheck(ht.Context(), name, interval)
