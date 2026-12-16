@@ -421,3 +421,63 @@ The delivery locking. `tryDeliver` gives up when another deliverer holds `delive
 - While a check's Lettermint subject is rejected (422), and if the sender is misconfigured, every alert is dropped with only a log line.
 - The fuzz targets count S3 commits on every input, which gets slower as the commit history grows during long fuzz runs.
 - The alert machine checks that alerts were saved before they reached Lettermint only after each step, not at the instant of sending.
+
+## Step 4: Refuse out-of-range ports and control characters in URLs
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** Lead here. Q2: all four behaviour changes confirmed, keep them. Q3: yes, refuse out-of-range ports (0 and >65535) and C1 control characters in URLs (and names, if not already), with tests, planting a fault as before. Q1: I am asking Markus; do not touch that behaviour yet, I will send his answer here. Commit Q3 when done and end your turn with a short STATUS line in the report file (append, keep the rest).
+
+**Interpretation:** Make outbound URL validation refuse ports 0 and above 65535 and C1 control characters, check that names already refuse C1, test it all, and plant faults. Leave the dropping of changes of removed checks alone.
+
+**Inferred intent:** A URL becomes the check's name and the email subject, so it should be held to the same rules as a name, and a check that can never be called shouldn't be accepted.
+
+### What I did
+
+`validateURL` in `/service/check.go` now refuses any control character (`unicode.IsControl`, which covers C0, DEL, and C1) with "URL must not have control characters". It also refuses a port that isn't from 1 to 65535 with "URL port must be from 1 to 65535". Names already refused C1 characters, because `validateName` also uses `unicode.IsControl`.
+
+I tightened the tests first and saw them fail:
+
+- The parts oracle and `validURL` in `/service/check_test.go` and `validURL` in `/http/mcp_test.go` now require a port from 1 to 65535 and no control characters.
+- The URL generator draws the ports 0, 1, 65535, and 65536 directly, and path tokens U+0085, U+009F, and U+00A0 (a non-breaking space, which is valid).
+- `FuzzMCP` got seeds with ports 0, 65535, and 65536, and with U+0085.
+- The example test of invalid input got these URLs and names with U+0085, U+009F, and `\x80`.
+
+Before the fix, the properties failed with `expected an error forhttp://0.0.0.0:0`, `expected an error forHTTP://128.215.226.179:65536`, and an accepted URL with U+0085 in its path. `FuzzMCP` failed with `expected a tool error for add_outbound_check https://example.com:0`.
+
+### Why
+
+The lead confirmed the earlier behaviour changes and asked for these.
+
+### What worked
+
+Every planted fault was caught:
+
+- Port 0 allowed: shrunk to `http://0.0.0.0:0`.
+- Port 65536 allowed: shrunk to `http://0.0.0.0:65536`, and `FuzzMCP` failed on its seed.
+- C1 allowed in URLs: shrunk to `http://localhost/\u0085`.
+- C1 allowed in names: shrunk to `"\u0080"`.
+
+### What didn't work
+
+Nothing failed unexpectedly.
+
+### What I learned
+
+`url.Parse` refuses ASCII control characters, but not C1 characters, which are two bytes in UTF-8. It checks only that a port is numeric, not its range.
+
+### What was tricky
+
+The round-trip property builds valid URLs from the same parts generator, so it now strips control characters from the path and drops an invalid port before adding the check.
+
+### What warrants review
+
+`validateURL` in `/service/check.go`. A URL with a port like `:080` is read as 80 and accepted.
+
+Markus decided that dropping a change of a check that's removed before the change is saved is too fringe to matter, so the drop stays, with no spec change. `RemoveCheck`'s doc comment now says so: saved alerts are still sent, but a change that isn't saved yet is dropped. The state machine already allowed the drop: removal marks the check's unsaved changes lost. Its doc comment now says that's by design, and lists the check that every saved alert reaches Lettermint, which step 3 added.
+
+### Future work
+
+None from this step.

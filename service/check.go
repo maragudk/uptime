@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -94,7 +95,8 @@ func (m *Monitor) ChangeInboundCheck(ctx context.Context, id model.ID, name stri
 	})
 }
 
-// RemoveCheck with the given ID, of either kind. Its alerts are still sent.
+// RemoveCheck with the given ID, of either kind. Its saved alerts are still sent, but a change of it that
+// isn't saved yet is dropped.
 // Returns [model.ErrCheckNotFound] if there is no check with the ID.
 func (m *Monitor) RemoveCheck(ctx context.Context, id model.ID) error {
 	if !m.Ready() {
@@ -178,10 +180,14 @@ func (m *Monitor) changeCheck(ctx context.Context, id model.ID, kind model.Kind,
 	return st.Check, nil
 }
 
-// validateURL of an outbound check, which must be an absolute http or https URL in valid UTF-8.
+// validateURL of an outbound check, which must be an absolute http or https URL in valid UTF-8, without
+// control characters or user info, with a host name, and with a port from 1 to 65535 if it has one.
 func validateURL(u string) error {
 	if !utf8.ValidString(u) {
 		return errors.New("URL must be valid UTF-8")
+	}
+	if strings.ContainsFunc(u, unicode.IsControl) {
+		return errors.New("URL must not have control characters")
 	}
 	parsed, err := url.Parse(u)
 	if err != nil {
@@ -195,6 +201,11 @@ func validateURL(u string) error {
 	}
 	if parsed.User != nil {
 		return errors.New("URL must not have a user name or password")
+	}
+	if port := parsed.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return errors.New("URL port must be from 1 to 65535")
+		}
 	}
 	return nil
 }

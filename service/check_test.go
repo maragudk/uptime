@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -109,12 +110,13 @@ func TestMonitor_checks(t *testing.T) {
 
 		e := servicetest.NewEnv(t)
 
-		for _, u := range []string{"", "example.com", "ftp://example.com", "https://", "http://exa mple.com", "https://me:secret@example.com"} {
+		for _, u := range []string{"", "example.com", "ftp://example.com", "https://", "http://exa mple.com", "https://me:secret@example.com",
+			"http://:80", "https://example.com:0", "https://example.com:65536", "https://example.com/\u0085", "https://example.com/\x80"} {
 			_, err := e.Monitor.AddOutboundCheck(t.Context(), u)
 			is.True(t, err != nil, "expected an error for URL "+u)
 		}
 
-		for _, name := range []string{" ", "Back\nup", "Back\x00up"} {
+		for _, name := range []string{" ", "Back\nup", "Back\x00up", "Back\u0085up", "Back\u009fup", "\x80"} {
 			_, err := e.Monitor.AddInboundCheck(t.Context(), name, time.Hour)
 			is.True(t, err != nil, "expected an error for name "+name)
 		}
@@ -147,12 +149,13 @@ func urlFromParts() hegel.Generator[urlParts] {
 			)),
 			port: hegel.Draw(tc, hegel.OneOf(
 				hegel.Just(""),
+				hegel.Map(hegel.SampledFrom([]int{0, 1, 65535, 65536}), func(p int) string { return ":" + fmt.Sprint(p) }),
 				hegel.Map(hegel.Integers(0, 99999), func(p int) string { return ":" + fmt.Sprint(p) }),
 			)),
 			path: hegel.Draw(tc, hegel.OneOf(
 				hegel.Just(""),
 				// A path doesn't start with "//", which would make what follows a host.
-				hegel.Map(hegel.Lists(hegel.SampledFrom([]string{"a", "B", "0", "-", ".", "_", "~", "/", "%20", "%C3%A6", "æ", "\xff"})).MaxSize(10),
+				hegel.Map(hegel.Lists(hegel.SampledFrom([]string{"a", "B", "0", "-", ".", "_", "~", "/", "%20", "%C3%A6", "æ", "\xff", "\u0085", "\u009f", "\u00a0"})).MaxSize(10),
 					func(parts []string) string { return "/" + strings.TrimLeft(strings.Join(parts, ""), "/") }),
 			)),
 			rest: hegel.Draw(tc, hegel.SampledFrom([]string{"", "?q=1", "#top", "?q=a&r=b#top"})),
@@ -164,19 +167,35 @@ func (p urlParts) String() string {
 	return p.scheme + p.separator + p.user + p.host + p.port + p.path + p.rest
 }
 
-// valid is true if the parts make an absolute http or https URL in valid UTF-8, with a host name and
-// without user info, as outbound checks need.
+// valid is true if the parts make an absolute http or https URL in valid UTF-8 without control characters,
+// with a host name, a port from 1 to 65535 if any, and without user info, as outbound checks need.
 func (p urlParts) valid() bool {
 	scheme := strings.ToLower(p.scheme)
+	var port int
+	if p.port != "" {
+		_, _ = fmt.Sscan(p.port[1:], &port)
+	}
 	return (scheme == "http" || scheme == "https") && p.separator == "://" && p.user == "" && p.host != "" &&
-		utf8.ValidString(p.path)
+		utf8.ValidString(p.path) && !strings.ContainsFunc(p.path, unicode.IsControl) &&
+		(p.port == "" || (port >= 1 && port <= 65535))
 }
 
-// validURL is true for an absolute http or https URL in valid UTF-8, with a host name and without user
-// info, as outbound checks need.
+// validURL is true for an absolute http or https URL in valid UTF-8 without control characters, with a
+// host name, a port from 1 to 65535 if any, and without user info, as outbound checks need.
 func validURL(u string) bool {
 	parsed, err := url.Parse(u)
-	return err == nil && utf8.ValidString(u) && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" && parsed.User == nil
+	return err == nil && utf8.ValidString(u) && !strings.ContainsFunc(u, unicode.IsControl) &&
+		(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" && parsed.User == nil &&
+		validPort(parsed.Port())
+}
+
+// validPort is true for no port, or one from 1 to 65535.
+func validPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 // validName is true for an inbound check's name, which has more than whitespace, is valid UTF-8, and has
@@ -231,7 +250,7 @@ func newMemMonitor(t *hegel.T) *service.Monitor {
 func TestMonitor_checkValidation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("adds or changes to a URL if and only if it's an absolute http or https URL with a host name and without user info", func(t *testing.T) {
+	t.Run("adds or changes to a URL if and only if it's an absolute http or https URL with a host name, a valid port, and without user info or control characters", func(t *testing.T) {
 		t.Parallel()
 
 		hegel.Test(t, func(ht *hegel.T) {
@@ -348,6 +367,15 @@ func TestMonitor_checkRoundTrip(t *testing.T) {
 				p.separator, p.user = "://", ""
 				p.host = hegel.Draw(ht, hegel.Domains().MaxLength(50))
 				p.path = strings.ToValidUTF8(p.path, "")
+				p.path = strings.Map(func(r rune) rune {
+					if unicode.IsControl(r) {
+						return -1
+					}
+					return r
+				}, p.path)
+				if !p.valid() {
+					p.port = ""
+				}
 				c, err = e.Monitor.AddOutboundCheck(ht.Context(), p.String())
 			} else {
 				name := hegel.Draw(ht, hegel.Text().ExcludeCategories([]string{"Cc", "Cs"}).MinSize(1).MaxSize(200))

@@ -82,9 +82,11 @@ func TestMonitor_Tick(t *testing.T) {
 //   - every check's status is what the model says, and a restart brings back the status in the database;
 //   - every saved change is one the model made, and saved changes alternate between down and up;
 //   - a change is only ever unsaved while saving fails, so it's lost only to a restart while the database
-//     fails, or to its check's removal;
+//     fails, or to its check's removal, which drops a change not yet saved, as designed;
 //   - every alert that reaches Lettermint was saved first, with the same content, and each check's alerts
 //     reach Lettermint in the order they were saved, without gaps;
+//   - once Lettermint takes alerts, every alert the monitor knows is saved reaches it, whether saving and
+//     deleting work or not;
 //   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
 //   - a step that changes nothing writes nothing to the database.
 //

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -236,6 +237,10 @@ func FuzzMCP(f *testing.F) {
 		{addOutbound, "ftp://example.com", ""},
 		{addOutbound, "https://me@example.com", ""},
 		{addOutbound, "https://exa\x80mple.com", ""},
+		{addOutbound, "https://example.com:0", ""},
+		{addOutbound, "https://example.com:65535", ""},
+		{addOutbound, "https://example.com:65536", ""},
+		{addOutbound, "https://example.com/\u0085", ""},
 		{changeOutbound, "http://localhost:8080", ""},
 		{changeOutbound, "", ""},
 		{addInbound, "Nightly backup", "24h"},
@@ -356,10 +361,21 @@ func jsonRoundTrip(t *testing.T, s string) string {
 	return s
 }
 
-// validURL is true for an absolute http or https URL with a host name and without user info.
+// validURL is true for an absolute http or https URL without control characters, with a host name, a port
+// from 1 to 65535 if any, and without user info.
 func validURL(u string) bool {
 	parsed, err := url.Parse(u)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" && parsed.User == nil
+	if err != nil || strings.ContainsFunc(u, unicode.IsControl) {
+		return false
+	}
+	port := 0
+	if parsed.Port() != "" {
+		if port, err = strconv.Atoi(parsed.Port()); err != nil {
+			return false
+		}
+	}
+	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" && parsed.User == nil &&
+		(parsed.Port() == "" || (port >= 1 && port <= 65535))
 }
 
 // validName is true for a name without leading or trailing whitespace, which isn't empty and has no
