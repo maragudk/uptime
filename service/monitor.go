@@ -75,8 +75,9 @@ type Monitor struct {
 	// configMu is held while changing check configuration, so one change runs at a time.
 	configMu sync.Mutex
 
-	// deliverMu is held while saving changes and sending alerts, so one deliverer runs at a time.
-	deliverMu sync.Mutex
+	// deliverLock is held while saving changes and sending alerts, so one deliverer runs at a time. It holds
+	// a value while held, which makes waiting for it something that can be given up.
+	deliverLock chan struct{}
 }
 
 // checkState is a check, and what's known about it only in memory.
@@ -129,6 +130,7 @@ func NewMonitor(opts NewMonitorOptions) *Monitor {
 		clock:             opts.Clock,
 		db:                opts.DB,
 		deadMansSwitchURL: opts.DeadMansSwitchURL,
+		deliverLock:       make(chan struct{}, 1),
 		log:               opts.Log,
 		sender:            opts.Sender,
 		tracer:            otel.Tracer("app/service"),
@@ -136,7 +138,8 @@ func NewMonitor(opts NewMonitorOptions) *Monitor {
 }
 
 // Start the monitor by preparing it with [Monitor.Prepare], and then running a [Monitor.Tick] at once
-// and once a minute after that, until the context is done or a tick fails.
+// and once a minute after that, until the context is done or a tick fails. Once the context is done, it
+// tries for at most 5 seconds to save the changes and send the alerts that are left, before returning.
 func (m *Monitor) Start(ctx context.Context) error {
 	m.log.Info("Waiting for the database to serve")
 	if err := m.Prepare(ctx); err != nil {
@@ -151,18 +154,31 @@ func (m *Monitor) Start(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
+		// A tick returns no error once the context is done.
 		if err := m.Tick(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
 			return err
 		}
 
 		select {
 		case <-ctx.Done():
+			m.flush(ctx)
 			return nil
 		case <-ticker.C:
 		}
+	}
+}
+
+// flush the changes and alerts that are left, giving up after 5 seconds, so a database or Lettermint
+// that hangs doesn't hold up stopping. A change recorded while a cancelled tick delivered is saved this
+// way, which would be lost otherwise.
+func (m *Monitor) flush(ctx context.Context) {
+	ctx, cancel := m.clock.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	m.deliverLeftovers(ctx)
+
+	if m.hasUnsaved() {
+		m.log.Error("Stopping with check changes that aren't saved, whose alerts are lost")
 	}
 }
 
@@ -288,11 +304,11 @@ func (m *Monitor) changeLocked(ctx context.Context, st *checkState, status model
 // tryDeliver with [Monitor.deliverLocked], unless another deliverer is busy, which then delivers this
 // change too, or the next tick does.
 func (m *Monitor) tryDeliver(ctx context.Context) {
-	for m.deliverMu.TryLock() {
+	for m.tryLockDeliver() {
 		saved := m.deliverLocked(ctx)
-		m.deliverMu.Unlock()
+		m.unlockDeliver()
 
-		// A change recorded while delivering, whose deliverer found deliverMu held, is still unsaved. Saving
+		// A change recorded while delivering, whose deliverer found deliverLock held, is still unsaved. Saving
 		// it now keeps it from waiting for the next tick, and from being lost if the instance stops before.
 		if !saved || !m.hasUnsaved() {
 			return
@@ -307,10 +323,36 @@ func (m *Monitor) hasUnsaved() bool {
 	return len(m.unsaved) > 0
 }
 
+// tryLockDeliver takes deliverLock if it's free, and returns whether it did.
+func (m *Monitor) tryLockDeliver() bool {
+	select {
+	case m.deliverLock <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// lockDeliver waits until it takes deliverLock, or the context is done, and returns whether it took it.
+func (m *Monitor) lockDeliver(ctx context.Context) bool {
+	select {
+	case m.deliverLock <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *Monitor) unlockDeliver() {
+	<-m.deliverLock
+}
+
 // deliverLeftovers of earlier attempts, and changes no deliverer has picked up, in a span of their own if
-// there are any.
+// there are any. It gives up if the context is done before another deliverer is.
 func (m *Monitor) deliverLeftovers(ctx context.Context) {
-	m.deliverMu.Lock()
+	if !m.lockDeliver(ctx) {
+		return
+	}
 
 	m.mu.Lock()
 	empty := len(m.unsaved) == 0 && len(m.unsent) == 0
@@ -323,9 +365,9 @@ func (m *Monitor) deliverLeftovers(ctx context.Context) {
 		defer span.End()
 		saved = m.deliverLocked(ctx)
 	}
-	m.deliverMu.Unlock()
+	m.unlockDeliver()
 
-	// A change recorded meanwhile, whose deliverer found deliverMu held, is still unsaved.
+	// A change recorded meanwhile, whose deliverer found deliverLock held, is still unsaved.
 	if saved && m.hasUnsaved() {
 		m.tryDeliver(ctx)
 	}
@@ -336,7 +378,7 @@ func (m *Monitor) deliverLeftovers(ctx context.Context) {
 // the first alert that can't be sent, so everything happens in order. Changes recorded while sending are
 // saved too, but once an alert can't be sent, no other is sent until the next delivery. An alert that was
 // sent but couldn't be deleted isn't sent again, and an alert that can never be sent is dropped, see
-// [Monitor]. It returns whether every change was saved. Requires deliverMu to be held.
+// [Monitor]. It returns whether every change was saved. Requires deliverLock to be held.
 func (m *Monitor) deliverLocked(ctx context.Context) bool {
 	sending := true
 	for {
@@ -351,7 +393,7 @@ func (m *Monitor) deliverLocked(ctx context.Context) bool {
 }
 
 // saveLocked the queued changes with their alerts, oldest first, and returns whether all were saved.
-// Requires deliverMu to be held.
+// Requires deliverLock to be held.
 func (m *Monitor) saveLocked(ctx context.Context) bool {
 	for {
 		m.mu.Lock()
@@ -385,7 +427,7 @@ func (m *Monitor) saveLocked(ctx context.Context) bool {
 
 // sendLocked the saved alerts, oldest first, deleting each once sent, and returns whether all were sent.
 // Sending stops at the first alert that can't be sent. An alert that was sent but can't be deleted stays
-// queued, without holding up the ones after it. Requires deliverMu to be held.
+// queued, without holding up the ones after it. Requires deliverLock to be held.
 func (m *Monitor) sendLocked(ctx context.Context) bool {
 	for i := 0; ; {
 		m.mu.Lock()

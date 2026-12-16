@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,205 @@ func TestMonitor_Start(t *testing.T) {
 		cancel()
 		is.NotError(t, <-errs)
 	})
+
+	t.Run("saves and sends what's left when the context is done, like a change recorded while a cancelled tick delivers", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		inbound, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", time.Minute)
+		is.NotError(t, err)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err = e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		sender := &blockingSender{
+			alertSender: servicetest.NewSender(t, e.Lettermint),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		sender.armed.Store(true)
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+
+		// The first tick blocks sending the outbound check's alert, while the inbound check misses its
+		// deadline and is called, which records two changes the tick has to save. Then the tick is cancelled,
+		// and the send fails.
+		waitFor(t, sender.entered, "the first tick to send an alert")
+		e.Clock.Advance(2 * time.Minute)
+		is.NotError(t, m.ReceiveInbound(t.Context(), inbound.ID))
+		cancel()
+		close(sender.release)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 3, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+		is.Equal(t, "Down: Backup", emails[1].Subject)
+		is.Equal(t, "Up: Backup", emails[2].Subject)
+
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 0, len(alerts))
+	})
+
+	t.Run("gives up on what's left after 5 seconds, when sending an alert hangs", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+		sender := &hangingSender{alertSender: servicetest.NewSender(t, e.Lettermint), entered: make(chan struct{})}
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+		waitForTick(t, e)
+
+		sender.armed.Store(true)
+		cancel()
+		waitFor(t, sender.entered, "the monitor to send the alert that's left")
+		advanceAtTimeout(t, e, 5*time.Second)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		// The alert is still saved, for the next instance to send
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 1, len(alerts))
+	})
+
+	t.Run("gives up on what's left after 5 seconds, when another delivery hangs", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		inbound, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", time.Minute)
+		is.NotError(t, err)
+		sender := &blockingSender{
+			alertSender: servicetest.NewSender(t, e.Lettermint),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+		waitForTick(t, e)
+
+		// A late inbound call delivers its changes, and hangs sending the first alert.
+		e.Clock.Advance(2 * time.Minute)
+		sender.armed.Store(true)
+		received := make(chan error, 1)
+		go func() {
+			received <- m.ReceiveInbound(t.Context(), inbound.ID)
+		}()
+		waitFor(t, sender.entered, "the inbound call to send an alert")
+
+		cancel()
+		advanceAtTimeout(t, e, 5*time.Second)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		close(sender.release)
+		is.NotError(t, receive(t, received, "the inbound call to return"))
+	})
+}
+
+func newMonitorWithSender(t *testing.T, e *servicetest.Env, sender interface {
+	SendAlert(ctx context.Context, a model.Alert) error
+}) *service.Monitor {
+	t.Helper()
+
+	return service.NewMonitor(service.NewMonitorOptions{
+		Clock:             e.Clock,
+		DB:                e.DB,
+		DeadMansSwitchURL: e.DeadMansSwitch.URL,
+		Log:               servicetest.NewLogger(t),
+		Sender:            sender,
+	})
+}
+
+// hangingSender of alerts which, once armed, blocks every send until its context is done.
+type hangingSender struct {
+	alertSender interface {
+		SendAlert(ctx context.Context, a model.Alert) error
+	}
+	armed   atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (s *hangingSender) SendAlert(ctx context.Context, a model.Alert) error {
+	if s.armed.Load() {
+		s.once.Do(func() { close(s.entered) })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.alertSender.SendAlert(ctx, a)
+}
+
+// waitFor the channel to be closed or receive, failing the test after a generous 10 seconds.
+func waitFor(t *testing.T, c <-chan struct{}, what string) {
+	t.Helper()
+
+	select {
+	case <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for", what)
+	}
+}
+
+// receive from the channel, failing the test after a generous 10 seconds.
+func receive[T any](t *testing.T, c <-chan T, what string) T {
+	t.Helper()
+
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for", what)
+		var zero T
+		return zero
+	}
+}
+
+// waitForTick of a started monitor, which calls the dead man's switch last, failing the test after a
+// generous 10 seconds.
+func waitForTick(t *testing.T, e *servicetest.Env) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for len(e.DeadMansSwitch.Requests()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no tick within 10 seconds")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// advanceAtTimeout the env's clock by the given duration, once a timeout of that duration is given out,
+// so it ends.
+func advanceAtTimeout(t *testing.T, e *servicetest.Env, d time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Contains(e.Clock.Timeouts(), d) {
+		if time.Now().After(deadline) {
+			t.Fatal("no timeout of", d, "within 10 seconds")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	e.Clock.Advance(d)
 }
 
 func TestMonitor_Tick(t *testing.T) {
