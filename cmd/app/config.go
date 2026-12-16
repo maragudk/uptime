@@ -42,7 +42,7 @@ func loadConfig() (config, error) {
 		bucket:                required("S3_BUCKET_NAME"),
 		cacheDir:              required("DATABASE_CACHE_DIR"),
 		deadMansSwitchURL:     required("DEAD_MANS_SWITCH_URL"),
-		endpoint:              required("AWS_ENDPOINT_URL"),
+		endpoint:              required("AWS_ENDPOINT_URL_S3"),
 		lettermintKey:         required("LETTERMINT_KEY"),
 		pathStyle:             env.GetBoolOrDefault("S3_PATH_STYLE", false),
 		prefix:                required("S3_PREFIX"),

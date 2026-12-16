@@ -9,7 +9,7 @@ import (
 
 var requiredEnv = map[string]string{
 	"AWS_ACCESS_KEY_ID":       "access",
-	"AWS_ENDPOINT_URL":        "https://t3.storage.dev",
+	"AWS_ENDPOINT_URL_S3":     "https://t3.storage.dev",
 	"AWS_REGION":              "auto",
 	"AWS_SECRET_ACCESS_KEY":   "secretsecret",
 	"DATABASE_CACHE_DIR":      "cache",
@@ -30,6 +30,8 @@ func setEnv(t *testing.T, except string) {
 		}
 		t.Setenv(name, value)
 	}
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	t.Setenv("AWS_ENDPOINT_URL_IAM", "")
 	t.Setenv("S3_PATH_STYLE", "")
 	t.Setenv("SERVER_ADDRESS", "")
 }
@@ -58,6 +60,25 @@ func TestLoadConfig(t *testing.T) {
 			senderEmailAddress:    "uptime@example.com",
 			serverAddress:         ":1234",
 		}, c)
+	})
+
+	t.Run("takes the S3 endpoint from AWS_ENDPOINT_URL_S3, not the general or IAM endpoints of Tigris-style setups", func(t *testing.T) {
+		setEnv(t, "")
+		t.Setenv("AWS_ENDPOINT_URL", "https://fly.storage.tigris.dev")
+		t.Setenv("AWS_ENDPOINT_URL_IAM", "https://iam.storage.dev")
+
+		c, err := loadConfig()
+		is.NotError(t, err)
+		is.Equal(t, "https://t3.storage.dev", c.endpoint)
+	})
+
+	t.Run("fails naming AWS_ENDPOINT_URL_S3 when only AWS_ENDPOINT_URL is set", func(t *testing.T) {
+		setEnv(t, "AWS_ENDPOINT_URL_S3")
+		t.Setenv("AWS_ENDPOINT_URL", "https://t3.storage.dev")
+
+		_, err := loadConfig()
+		is.True(t, err != nil, "expected an error")
+		is.Equal(t, "missing required environment variables: AWS_ENDPOINT_URL_S3", err.Error())
 	})
 
 	for name := range requiredEnv {
