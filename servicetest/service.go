@@ -1,0 +1,276 @@
+// Package servicetest provides testing helpers for the service package.
+package servicetest
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"app/s4ql"
+	"app/s4qltest"
+	"app/service"
+)
+
+// Env of a [service.Monitor] under test, with a fake clock, a fake Lettermint, and a fake dead man's
+// switch, on a database of its own. The monitor is prepared, so it's ready.
+type Env struct {
+	Clock          *Clock
+	DB             *s4ql.Database
+	DeadMansSwitch *Counter
+	Lettermint     *Lettermint
+	Monitor        *service.Monitor
+}
+
+// NewEnv for testing.
+func NewEnv(t *testing.T) *Env {
+	t.Helper()
+
+	e := &Env{
+		Clock:          NewClock(),
+		DB:             s4qltest.NewDatabase(t),
+		DeadMansSwitch: NewCounter(t, http.StatusOK),
+		Lettermint:     NewLettermint(t),
+	}
+	e.Monitor = e.newMonitor(t)
+	return e
+}
+
+// Restart the monitor: close its database instance, and prepare a new monitor on a new instance of the
+// same database. The clock, the fake Lettermint, and the fake dead man's switch stay.
+func (e *Env) Restart(t *testing.T) {
+	t.Helper()
+
+	e.DB = s4qltest.Restart(t, e.DB)
+	e.Monitor = e.newMonitor(t)
+}
+
+func (e *Env) newMonitor(t *testing.T) *service.Monitor {
+	t.Helper()
+
+	m := NewMonitor(t, e.DB, e.Clock, e.Lettermint, e.DeadMansSwitch.URL)
+	if err := m.Prepare(t.Context()); err != nil {
+		t.Fatal("error preparing monitor:", err)
+	}
+	return m
+}
+
+// NewMonitor for testing, with a logger of its own, which isn't prepared.
+func NewMonitor(t *testing.T, db *s4ql.Database, clock *Clock, lettermint *Lettermint, deadMansSwitchURL string) *service.Monitor {
+	t.Helper()
+
+	sender, err := service.NewLettermint(service.NewLettermintOptions{
+		BaseURL: lettermint.URL,
+		From:    "uptime@example.com",
+		Key:     "lm_test",
+		To:      "me@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return service.NewMonitor(service.NewMonitorOptions{
+		Clock:             clock,
+		DB:                db,
+		DeadMansSwitchURL: deadMansSwitchURL,
+		Log:               slog.New(slog.NewTextHandler(&testWriter{t: t}, nil)),
+		Sender:            sender,
+	})
+}
+
+// testWriter logs through the test it belongs to, so the monitor says what it did under the test that
+// ran it and stays quiet unless that test fails.
+type testWriter struct {
+	t *testing.T
+}
+
+func (t *testWriter) Write(p []byte) (n int, err error) {
+	t.t.Log(string(p))
+	return len(p), nil
+}
+
+// Clock which is fake: time moves only with [Clock.Advance], sleeping returns at once without moving
+// it, and a timeout is done only when the clock is advanced to its deadline.
+type Clock struct {
+	mu       sync.Mutex
+	now      time.Time
+	sleeps   []time.Duration
+	timeouts []timeout
+}
+
+type timeout struct {
+	deadline time.Time
+	cancel   context.CancelFunc
+}
+
+// NewClock at 2026-12-16 12:00 UTC.
+func NewClock() *Clock {
+	return &Clock{now: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// Sleep records the duration and returns at once, unless the context is done.
+func (c *Clock) Sleep(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.sleeps = append(c.sleeps, d)
+	c.mu.Unlock()
+	return ctx.Err()
+}
+
+// Sleeps recorded so far.
+func (c *Clock) Sleeps() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
+}
+
+func (c *Clock) WithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.timeouts = append(c.timeouts, timeout{deadline: c.now.Add(d), cancel: cancel})
+	return ctx, cancel
+}
+
+// Advance the clock, ending the timeouts whose deadline it reaches.
+func (c *Clock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.now = c.now.Add(d)
+
+	var remaining []timeout
+	for _, t := range c.timeouts {
+		if !t.deadline.After(c.now) {
+			t.cancel()
+			continue
+		}
+		remaining = append(remaining, t)
+	}
+	c.timeouts = remaining
+}
+
+// Counter is an HTTP server which records the methods of the requests it gets, and answers them with a
+// status code.
+type Counter struct {
+	*httptest.Server
+	mu         sync.Mutex
+	requests   []string
+	statusCode int
+}
+
+// NewCounter answering with the given status code. It's closed when the test ends.
+func NewCounter(t *testing.T, statusCode int) *Counter {
+	t.Helper()
+
+	c := &Counter{statusCode: statusCode}
+	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		c.requests = append(c.requests, r.Method)
+		statusCode := c.statusCode
+		c.mu.Unlock()
+		w.WriteHeader(statusCode)
+	}))
+	t.Cleanup(c.Close)
+	return c
+}
+
+// Requests the counter has got so far, as their methods.
+func (c *Counter) Requests() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.requests...)
+}
+
+// SetStatusCode the counter answers with from now on.
+func (c *Counter) SetStatusCode(statusCode int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.statusCode = statusCode
+}
+
+// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts.
+type Lettermint struct {
+	*httptest.Server
+	mu       sync.Mutex
+	attempts int
+	emails   []Email
+	failing  bool
+}
+
+// Email accepted by the fake [Lettermint].
+type Email struct {
+	From           string
+	To             []string
+	Subject        string
+	Text           string
+	IdempotencyKey string
+}
+
+// NewLettermint fake. It's closed when the test ends.
+func NewLettermint(t *testing.T) *Lettermint {
+	t.Helper()
+
+	l := &Lettermint{}
+	l.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+
+		l.attempts++
+
+		if r.Method != http.MethodPost || r.URL.Path != "/send" || r.Header.Get("x-lettermint-token") != "lm_test" {
+			http.Error(w, `{"message":"unexpected request"}`, http.StatusBadRequest)
+			return
+		}
+
+		if l.failing {
+			http.Error(w, `{"message":"oh no"}`, http.StatusInternalServerError)
+			return
+		}
+
+		var e Email
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+			http.Error(w, `{"message":"invalid JSON"}`, http.StatusBadRequest)
+			return
+		}
+		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
+		l.emails = append(l.emails, e)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"message_id":"msg_123","status":"pending"}`))
+	}))
+	t.Cleanup(l.Close)
+	return l
+}
+
+// Emails accepted so far.
+func (l *Lettermint) Emails() []Email {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Email(nil), l.emails...)
+}
+
+// Attempts to send an email so far, accepted or not.
+func (l *Lettermint) Attempts() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.attempts
+}
+
+// SetFailing so the fake answers every send with an error, or stops doing so.
+func (l *Lettermint) SetFailing(failing bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failing = failing
+}
