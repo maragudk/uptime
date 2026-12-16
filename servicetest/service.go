@@ -241,11 +241,12 @@ func (c *Counter) SetStatusCode(statusCode int) {
 // rejects.
 type Lettermint struct {
 	*httptest.Server
-	mu        sync.Mutex
-	answered  []Email
-	attempts  int
-	failing   bool
-	rejecting string
+	mu           sync.Mutex
+	answered     []Email
+	attempts     int
+	failing      bool
+	rejecting    string
+	rejectingAll bool
 }
 
 // Email answered by the fake [Lettermint], which accepted or rejected it.
@@ -289,7 +290,7 @@ func NewLettermint(t testing.TB) *Lettermint {
 
 		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
 
-		if l.rejecting != "" && e.Subject == l.rejecting {
+		if l.rejectingAll || (l.rejecting != "" && e.Subject == l.rejecting) {
 			e.Rejected = true
 			l.answered = append(l.answered, e)
 			http.Error(w, `{"message":"The subject is invalid.","errors":{"subject":["The subject is invalid."]}}`, http.StatusUnprocessableEntity)
@@ -339,6 +340,14 @@ func (l *Lettermint) SetRejecting(subject string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rejecting = subject
+}
+
+// SetRejectingAll so the fake answers every send with 422 Unprocessable Entity, like Lettermint does for
+// every email of a misconfigured sender, or stops doing so.
+func (l *Lettermint) SetRejectingAll(rejecting bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rejectingAll = rejecting
 }
 
 // SetFailing so the fake answers every send with an error, or stops doing so.

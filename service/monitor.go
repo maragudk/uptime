@@ -53,8 +53,8 @@ var errAlertRejected = errors.New("alert rejected")
 // and when check configuration changes.
 //
 // An alert that can never be sent is dropped, so it doesn't hold up the ones after it. The dead man's
-// switch isn't called from then on, until a later alert is sent, so whoever watches the dead man's switch
-// notices. That's in memory only, so a new monitor calls the dead man's switch again.
+// switch isn't called from the next tick on, until a later alert is sent, so whoever watches the dead
+// man's switch notices. That's in memory only, so a new monitor calls the dead man's switch again.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -168,17 +168,23 @@ func (m *Monitor) Start(ctx context.Context) error {
 	}
 }
 
-// flush the changes and alerts that are left, giving up after 5 seconds, so a database or Lettermint
+// flush the changes and alerts that are left, giving up after 5 seconds, so a database or alert sender
 // that hangs doesn't hold up stopping. A change recorded while a cancelled tick delivered is saved this
 // way, which would be lost otherwise.
 func (m *Monitor) flush(ctx context.Context) {
 	ctx, cancel := m.clock.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
+	// Like a tick, it does nothing if the database doesn't serve, since another instance may have taken over.
+	if err := m.db.Serving(ctx); err != nil {
+		m.log.Error("Database doesn't serve, leaving what's left to the next instance", "error", err)
+		return
+	}
+
 	m.deliverLeftovers(ctx)
 
 	if m.hasUnsaved() {
-		m.log.Error("Stopping with check changes that aren't saved, whose alerts are lost")
+		m.log.Error("Stopping with check changes that aren't known to be saved, whose alerts may be lost")
 	}
 }
 
@@ -227,10 +233,10 @@ func (m *Monitor) Ready() bool {
 	return m.ready.Load()
 }
 
-// Tick runs everything that runs once a minute: it saves the changes and sends the alerts that are left
-// from before, then checks the inbound checks' deadlines and runs every outbound check, and then calls the
-// dead man's switch, unless an alert was rejected since an alert was last sent. It returns when all of
-// that is done. Ticks must not overlap.
+// Tick runs everything that runs once a minute: it calls the dead man's switch, unless an alert was
+// rejected after the last alert that was sent, and meanwhile saves the changes and sends the alerts that
+// are left from before, and then checks the inbound checks' deadlines and runs every outbound check. It
+// returns when all of that is done. Ticks must not overlap.
 //
 // If the database doesn't serve, the tick does nothing else, the monitor isn't ready anymore, and the
 // error is returned, since nothing can be saved, and another instance may have taken over.
@@ -244,9 +250,16 @@ func (m *Monitor) Tick(ctx context.Context) error {
 		return errors.Wrap(err, "database doesn't serve anymore")
 	}
 
-	m.deliverLeftovers(ctx)
-
 	var wg sync.WaitGroup
+
+	// Whether to call it is decided first, so a rejection in this tick counts from the next one, and the
+	// call doesn't wait for anything else.
+	paused := m.rejected.Load()
+	wg.Go(func() {
+		m.callDeadMansSwitch(ctx, paused)
+	})
+
+	m.deliverLeftovers(ctx)
 
 	wg.Go(func() {
 		m.checkInboundDeadlines(ctx)
@@ -259,9 +272,6 @@ func (m *Monitor) Tick(ctx context.Context) error {
 	}
 
 	wg.Wait()
-
-	// Called last, so it reflects every alert sent or rejected in this tick.
-	m.callDeadMansSwitch(ctx)
 	return nil
 }
 

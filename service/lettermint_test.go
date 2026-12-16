@@ -10,6 +10,7 @@ import (
 	"maragu.dev/is"
 
 	"app/model"
+	"app/service"
 	"app/servicetest"
 )
 
@@ -41,6 +42,27 @@ func TestLettermint_SendAlert(t *testing.T) {
 		is.True(t, oteltest.HasAttribute(attrs, attribute.String("uptime.alert.id", "a_123")))
 		is.True(t, oteltest.HasAttribute(attrs, attribute.Bool("uptime.alert.rejected", true)))
 		is.Equal(t, 1, len(spans[0].Events()), "recorded errors")
+	})
+
+	t.Run("records an alert Lettermint answers with 400 Bad Request as rejected", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+		lettermint := servicetest.NewLettermint(t)
+		// The fake answers a request with the wrong key with 400 Bad Request.
+		sender, err := service.NewLettermint(service.NewLettermintOptions{
+			BaseURL: lettermint.URL,
+			From:    "uptime@example.com",
+			Key:     "lm_wrong",
+			To:      "me@example.com",
+		})
+		is.NotError(t, err)
+
+		err = sender.SendAlert(t.Context(), alert)
+		is.True(t, err != nil, "expected an error")
+
+		spans := rootSpans(sr, "lettermint.send")
+		is.Equal(t, 1, len(spans))
+		is.Equal(t, "alert rejected", spans[0].Status().Description)
+		is.True(t, oteltest.HasAttribute(spans[0].Attributes(), attribute.Bool("uptime.alert.rejected", true)))
 	})
 
 	t.Run("records an alert that fails to send, but isn't rejected, as an error on its span", func(t *testing.T) {

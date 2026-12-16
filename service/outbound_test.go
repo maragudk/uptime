@@ -743,25 +743,29 @@ func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
 		is.Equal(t, 1, len(e.Lettermint.Emails()))
 		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
 
-		// The up alert is rejected, so the dead man's switch isn't called, in that tick or later ones
+		// The up alert is rejected, so the dead man's switch isn't called from the next tick on
 		healthy.Store(true)
 		e.Lettermint.SetRejecting("Up: " + target.URL)
 		tick(t, e)
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
+		tick(t, e)
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 
 		// An alert that fails to send, but isn't rejected, doesn't resume it
 		healthy.Store(false)
 		e.Lettermint.SetFailing(true)
 		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 
-		// Once Lettermint accepts that alert, the dead man's switch is called again, in the same tick
+		// Once Lettermint accepts that alert, the dead man's switch is called again from the next tick on
 		e.Lettermint.SetFailing(false)
 		tick(t, e)
 		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 		tick(t, e)
 		is.Equal(t, 3, len(e.DeadMansSwitch.Requests()))
+		tick(t, e)
+		is.Equal(t, 4, len(e.DeadMansSwitch.Requests()))
 
 		emails := e.Lettermint.Emails()
 		is.Equal(t, 2, len(emails))
@@ -777,11 +781,12 @@ func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
 		is.NotError(t, err)
 		e.Lettermint.SetRejecting("Down: " + target.URL)
 		tick(t, e)
-		is.Equal(t, 0, len(e.DeadMansSwitch.Requests()))
+		tick(t, e)
+		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
 
 		e.Restart(t)
 		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 	})
 }
 
@@ -853,21 +858,22 @@ func TestMonitor_Tick_deadMansSwitchSpans(t *testing.T) {
 		e.Lettermint.SetRejecting("Down: " + target.URL)
 
 		tick(t, e)
-
-		spans := rootSpans(sr, "uptime.dead_mans_switch")
-		is.Equal(t, 1, len(spans))
-		is.Equal(t, codes.Error, spans[0].Status().Code)
-		is.True(t, oteltest.HasAttribute(spans[0].Attributes(), attribute.Bool("uptime.dead_mans_switch.paused", true)))
-		is.Equal(t, 0, len(childSpansOf(sr, spans[0], "GET")))
-
+		tick(t, e)
 		e.Restart(t)
 		tick(t, e)
 
-		spans = rootSpans(sr, "uptime.dead_mans_switch")
-		is.Equal(t, 2, len(spans))
-		is.Equal(t, codes.Unset, spans[1].Status().Code)
-		is.True(t, oteltest.HasAttribute(spans[1].Attributes(), attribute.Bool("uptime.dead_mans_switch.paused", false)))
-		is.Equal(t, 1, len(childSpansOf(sr, spans[1], "GET")))
+		spans := rootSpans(sr, "uptime.dead_mans_switch")
+		is.Equal(t, 3, len(spans))
+		for i, paused := range []bool{false, true, false} {
+			is.True(t, oteltest.HasAttribute(spans[i].Attributes(), attribute.Bool("uptime.dead_mans_switch.paused", paused)), "span", i)
+			if paused {
+				is.Equal(t, codes.Error, spans[i].Status().Code)
+				is.Equal(t, 0, len(childSpansOf(sr, spans[i], "GET")))
+				continue
+			}
+			is.Equal(t, codes.Unset, spans[i].Status().Code)
+			is.Equal(t, 1, len(childSpansOf(sr, spans[i], "GET")))
+		}
 	})
 }
 
@@ -1016,15 +1022,15 @@ func TestMonitor_Tick_outboundRetries(t *testing.T) {
 				pauses[i] = append(pauses[i], d)
 			}
 
-			// Every attempt, and the call of the dead man's switch after them, is bounded by 10 seconds, so the
-			// tick is done well within the minute.
+			// Every attempt, and the call of the dead man's switch, is bounded by 10 seconds, so the run is
+			// done well within the minute.
 			timeouts := clock.Timeouts()
 			is.Equal(ht, expectedAttempts+1, len(timeouts), "timeouts")
 			for _, d := range timeouts {
 				is.Equal(ht, 10*time.Second, d)
 			}
-			longest := total + time.Duration(expectedAttempts+1)*10*time.Second
-			is.True(ht, longest < time.Minute, "tick takes at most", longest)
+			is.True(ht, total+time.Duration(expectedAttempts)*10*time.Second < time.Minute, "run takes at most",
+				total+time.Duration(expectedAttempts)*10*time.Second)
 		}, hegel.WithTestCases(servicetest.PropertyCases(t, 100)))
 
 		// The jitter makes the pauses differ between runs, which takes a few of them to see.

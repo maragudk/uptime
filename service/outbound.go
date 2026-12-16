@@ -121,14 +121,13 @@ func (m *Monitor) call(ctx context.Context, u string) (int, error) {
 	return res.StatusCode, nil
 }
 
-// callDeadMansSwitch once, so an external monitor hears that uptime is running, unless an alert was
-// rejected since an alert was last sent, so the external monitor hears that alerts don't go out.
+// callDeadMansSwitch once, so an external monitor hears that uptime is running, unless it's paused
+// because an alert was rejected, so the external monitor hears that alerts don't go out.
 // The call, or not calling, is a root span.
-func (m *Monitor) callDeadMansSwitch(ctx context.Context) {
+func (m *Monitor) callDeadMansSwitch(ctx context.Context, paused bool) {
 	ctx, span := m.tracer.Start(ctx, "uptime.dead_mans_switch", trace.WithNewRoot())
 	defer span.End()
 
-	paused := m.rejected.Load()
 	span.SetAttributes(attribute.Bool("uptime.dead_mans_switch.paused", paused))
 	if paused {
 		m.log.Error("Not calling dead man's switch, since an alert was rejected after the last alert was sent")
