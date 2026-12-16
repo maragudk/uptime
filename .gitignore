@@ -1,1 +1,9 @@
+/*.log
+/.claude/worktrees/
+/.env
+/.env*.local
+/.versitygw-test/
+/bin/
+/cache/
 /cover.out
+/go.work*

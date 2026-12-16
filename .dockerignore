@@ -1,0 +1,7 @@
+/.env
+/.env*.local
+/.versitygw-test/
+/bin/
+/cache/
+/cover.out
+/*.log

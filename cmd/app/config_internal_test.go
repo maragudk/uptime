@@ -1,0 +1,104 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"maragu.dev/is"
+)
+
+var requiredEnv = map[string]string{
+	"AWS_ACCESS_KEY_ID":       "access",
+	"AWS_ENDPOINT_URL":        "https://t3.storage.dev",
+	"AWS_REGION":              "auto",
+	"AWS_SECRET_ACCESS_KEY":   "secretsecret",
+	"DATABASE_CACHE_DIR":      "cache",
+	"DEAD_MANS_SWITCH_URL":    "https://uptime.example.com/heartbeat",
+	"LETTERMINT_KEY":          "lm_123",
+	"RECIPIENT_EMAIL_ADDRESS": "me@example.com",
+	"S3_BUCKET_NAME":          "bucket",
+	"S3_PREFIX":               "uptime",
+	"SENDER_EMAIL_ADDRESS":    "uptime@example.com",
+}
+
+func setEnv(t *testing.T, except string) {
+	t.Helper()
+
+	for name, value := range requiredEnv {
+		if name == except {
+			value = ""
+		}
+		t.Setenv(name, value)
+	}
+	t.Setenv("S3_PATH_STYLE", "")
+	t.Setenv("SERVER_ADDRESS", "")
+}
+
+// TestLoadConfig doesn't run in parallel, since it sets environment variables.
+func TestLoadConfig(t *testing.T) {
+	t.Run("loads the config from the environment", func(t *testing.T) {
+		setEnv(t, "")
+		t.Setenv("S3_PATH_STYLE", "true")
+		t.Setenv("SERVER_ADDRESS", ":1234")
+
+		c, err := loadConfig()
+		is.NotError(t, err)
+		is.Equal(t, config{
+			accessKeyID:           "access",
+			bucket:                "bucket",
+			cacheDir:              "cache",
+			deadMansSwitchURL:     "https://uptime.example.com/heartbeat",
+			endpoint:              "https://t3.storage.dev",
+			lettermintKey:         "lm_123",
+			pathStyle:             true,
+			prefix:                "uptime",
+			recipientEmailAddress: "me@example.com",
+			region:                "auto",
+			secretAccessKey:       "secretsecret",
+			senderEmailAddress:    "uptime@example.com",
+			serverAddress:         ":1234",
+		}, c)
+	})
+
+	for name := range requiredEnv {
+		t.Run("fails naming "+name+" when it's missing", func(t *testing.T) {
+			setEnv(t, name)
+
+			_, err := loadConfig()
+			is.True(t, err != nil, "expected an error")
+			is.Equal(t, "missing required environment variables: "+name, err.Error())
+		})
+	}
+
+	t.Run("fails naming every missing variable", func(t *testing.T) {
+		for name := range requiredEnv {
+			t.Setenv(name, "")
+		}
+
+		_, err := loadConfig()
+		is.True(t, err != nil, "expected an error")
+		for name := range requiredEnv {
+			is.True(t, strings.Contains(err.Error(), name), err.Error())
+		}
+	})
+
+	t.Run("fails when the dead man's switch URL isn't an http or https URL", func(t *testing.T) {
+		setEnv(t, "")
+		t.Setenv("DEAD_MANS_SWITCH_URL", "uptime.example.com/heartbeat")
+
+		_, err := loadConfig()
+		is.True(t, err != nil, "expected an error")
+		is.True(t, strings.Contains(err.Error(), "DEAD_MANS_SWITCH_URL"), err.Error())
+	})
+}
+
+// TestStart doesn't run in parallel, since it sets environment variables.
+func TestStart(t *testing.T) {
+	t.Run("fails before starting anything when a required variable is missing", func(t *testing.T) {
+		setEnv(t, "DEAD_MANS_SWITCH_URL")
+
+		err := start(t.Context(), nil, nil)
+		is.True(t, err != nil, "expected an error")
+		is.Equal(t, "missing required environment variables: DEAD_MANS_SWITCH_URL", err.Error())
+	})
+}
