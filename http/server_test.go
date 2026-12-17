@@ -36,6 +36,20 @@ func post(t *testing.T, url string) *http.Response {
 	return res
 }
 
+// call the URL with the method and a small body, and close the response body when the test ends.
+func call(t *testing.T, method, url string) *http.Response {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader("hi"))
+	is.NotError(t, err)
+	res, err := http.DefaultClient.Do(req)
+	is.NotError(t, err)
+	t.Cleanup(func() {
+		_ = res.Body.Close()
+	})
+	return res
+}
+
 func TestServer(t *testing.T) {
 	t.Parallel()
 

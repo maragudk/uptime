@@ -42,7 +42,7 @@ type checkOutput struct {
 	Kind       string `json:"kind" jsonschema:"outbound or inbound"`
 	Name       string `json:"name" jsonschema:"the check's name, which is the URL for an outbound check"`
 	URL        string `json:"url,omitempty" jsonschema:"the URL an outbound check calls once a minute"`
-	InboundURL string `json:"inbound_url,omitempty" jsonschema:"the URL to POST to for an inbound check"`
+	InboundURL string `json:"inbound_url,omitempty" jsonschema:"the URL to GET or POST to for an inbound check"`
 	Interval   string `json:"interval,omitempty" jsonschema:"the interval within which an inbound check expects a call, before 10% slack"`
 	Status     string `json:"status" jsonschema:"up or down"`
 	Since      string `json:"since" jsonschema:"when the check last changed between up and down, or was created, in RFC 3339"`
@@ -103,7 +103,7 @@ type removeCheckOutput struct {
 func newMCPServer(m monitor, baseURL string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "uptime", Version: "1.0.0"}, &mcp.ServerOptions{
 		Instructions: "uptime monitors outbound checks, which call a URL once a minute, and inbound checks, " +
-			"which expect a POST to their URL within their interval plus 10% slack. It emails when a check changes between up and down.",
+			"which expect a GET or POST to their URL within their interval plus 10% slack. It emails when a check changes between up and down.",
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -141,7 +141,7 @@ func newMCPServer(m monitor, baseURL string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "add_inbound_check",
-		Description: "Add an inbound check, which is down when no POST to its URL arrives within its interval plus 10% slack. Returns its ID and the URL to POST to.",
+		Description: "Add an inbound check, which is down when no GET or POST to its URL arrives within its interval plus 10% slack. Returns its ID and the URL to GET or POST to.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in addInboundCheckInput) (*mcp.CallToolResult, checkOutput, error) {
 		interval, err := time.ParseDuration(in.Interval)
 		if err != nil {

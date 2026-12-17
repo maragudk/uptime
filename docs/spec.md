@@ -12,7 +12,7 @@ This document holds only what Markus and maragubot have explicitly agreed to wri
 
 ## Inbound
 
-- **Each inbound check has a secret URL and an interval.** Calls arrive as POSTs to `/inbound/{id}`, where the ID is random and generated when the check is created. The check is down when no call has arrived within its interval plus slack, which is 10% of the interval.
+- **Each inbound check has a secret URL and an interval.** Calls arrive as GETs or POSTs to `/inbound/{id}`, where the ID is random and generated when the check is created. The check is down when no call has arrived within its interval plus slack, which is 10% of the interval.
 
 ## Alerts
 
