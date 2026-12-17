@@ -11,7 +11,7 @@ Made with ✨sparkles✨ by [maragu](https://www.maragu.dev/): independent softw
 
 ## What it does
 
-An outbound check calls its URL once a minute. A failed call is retried, up to 3 attempts in all, and the check goes down only when all 3 fail. An inbound check expects POSTs to `/inbound/{id}`, and goes down when none arrives within its interval plus 10% slack. Each change between up and down sends one email. If Lettermint answers 409 or fails after it may have sent it, the email can arrive twice.
+An outbound check calls its URL once a minute. A failed call is retried, up to 3 attempts in all, and the check goes down only when all 3 fail. An inbound check expects GETs or POSTs to `/inbound/{id}`, and goes down when none arrives within its interval plus 10% slack. Each change between up and down sends one email. If Lettermint answers 409 or fails after it may have sent it, the email can arrive twice.
 
 uptime also calls a dead man's switch URL once a minute, such as a BetterStack heartbeat, so you hear when uptime itself stops. It stops calling the URL while any alert has waited more than 5 minutes to be sent, whatever holds the alert up, so you hear when alerts don't go out either. The wait counts from the time of the change the alert is about, also for alerts uptime finds in the database when it starts. When Lettermint refuses an alert for good, answering 400 or 422, uptime drops that alert so later alerts still go out, but counts it as waiting until uptime restarts.
 
@@ -100,7 +100,8 @@ An interval is a Go duration such as `30m` or `24h`, of at least `1m`.
 ## Inbound calls
 
 ```sh
+curl http://uptime:8080/inbound/c_…
 curl -X POST http://uptime:8080/inbound/c_…
 ```
 
-The ID is the one from `add_inbound_check`. uptime answers `200 OK` for a known inbound check, `404` for any other ID, and `503` while it isn't ready, which is while it starts or while another instance holds the database. The call must be a POST, and its body is ignored. The ID is the only secret, so treat the URL as one.
+The ID is the one from `add_inbound_check`. uptime answers `200 OK` for a known inbound check, `404` for any other ID, and `503` while it isn't ready, which is while it starts or while another instance holds the database. The call can be a GET or a POST, and a POST's body is ignored. A HEAD counts as a call too, like a GET. Any other method gets `405`. The ID is the only secret, so treat the URL as one. Since a GET counts, anything that fetches the URL, such as a link preview, counts as a call.

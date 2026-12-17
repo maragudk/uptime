@@ -55,3 +55,52 @@ That HEAD behaviour is a deliberate, tested decision.
 ### Future work
 
 None.
+
+## Step 2: Accept GET (and HEAD) on the inbound endpoint
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** The brief: make `/http/inbound.go` accept GET as well as POST, per the Goal; decide HEAD, test it, and document it; update the README, `TestInbound`, `TestInbound_spans`, a GET-driven recovery test, and `FuzzInbound`; plant a fault.
+**Interpretation:** Register the same handler for `GET /inbound/{id}` and `POST /inbound/{id}`, and make every inbound test cover both methods.
+**Inferred intent:** Let simple clients (`curl`, cron heartbeats) ping an inbound check without `-X POST`.
+
+### What I did
+
+- `/http/inbound.go`: the handler is now a local func registered for both `GET /inbound/{id}` and `POST /inbound/{id}`. The doc comment says HEAD counts as a call and other methods get 405.
+- HEAD decision: keep it as a GET-equivalent, which is what Go's `ServeMux` does for a GET pattern. A HEAD is a reasonable ping, refusing it would take an extra route or a method check, and the risk it adds (prefetchers) already comes with GET. Its span is named `GET /inbound/{id}`, since that's the pattern it matched.
+- `/http/inbound_test.go`: `TestInbound` loops over GET and POST for the 200/404 subtest and a new recovery subtest (down check, two calls, one "Up" email). A HEAD subtest checks 200, 404, and that it recovers the check. PUT, PATCH, DELETE, and OPTIONS get 405, `Allow: GET, HEAD, POST`, and leave the check down. `TestInbound_spans` loops over GET and POST and matches the span name `<method> /inbound/{id}`. `FuzzInbound`'s oracle expects 200 for GET, HEAD, or POST to the check's URL. New seeds: HEAD, GET to the outbound/unknown/trailing-slash URLs, and PUT.
+- `/http/server_test.go`: a `call(t, method, url)` helper next to `post`.
+- `/http/mcp.go`: the MCP tool descriptions and the `inbound_url` schema said POST, so they now say GET or POST. The brief didn't mention them, but leaving them would have contradicted the spec.
+- `/README.md`: the overview line, both `curl` forms, and the HEAD/405 behaviour. It also notes that link previews count as calls.
+
+### Why
+
+The spec now allows GETs, and the Goal asks for identical behaviour to POST.
+
+### What worked
+
+The tests went red first (405 for GET/HEAD, `Allow` header was `POST`), then green after adding the route. Planted fault, removing the GET route: 7 `TestInbound` subtests, the GET `TestInbound_spans` subtest, and `FuzzInbound` seeds #2 (GET) and #3 (HEAD) fail with `Expected "200", but got "405"` or `Expected "GET, HEAD, POST", but got "POST"`. `make test` and `make lint` pass, and `go test ./http -run '^$' -fuzz FuzzInbound -fuzztime 30s` found nothing in about 750k execs.
+
+### What didn't work
+
+- The first `go test ./http` run failed on every test with `error creating bucket at http://localhost:7072, is the local S3 server running?`. The tests need `make test-up` and `AWS_ENDPOINT_URL=http://localhost:$(./versitygw.sh port versitygw-test)`, which `make test` sets.
+- After the planted-fault run, I restored with `git checkout http/inbound.go`, which also threw away the uncommitted real change. I reapplied it and reran the tests. Next time, commit before planting a fault, or revert the one line.
+
+### What I learned
+
+`ServeMux` sends `Allow: GET, HEAD, POST` on a 405 once both routes exist, so HEAD shows up there too.
+
+### What was tricky
+
+Nothing beyond the HEAD decision.
+
+### What warrants review
+
+- HEAD counts as a call, and its span is named `GET /inbound/{id}`.
+- The MCP description wording, "the URL to GET or POST to".
+
+### Future work
+
+None.

@@ -8,9 +8,10 @@ import (
 	"app/model"
 )
 
-// Inbound handles calls to inbound checks, as POST requests to /inbound/{id}.
+// Inbound handles calls to inbound checks, as GET or POST requests to /inbound/{id}. A HEAD request
+// matches the GET route, so it counts as a call too. Other methods get 405 Method Not Allowed.
 func Inbound(mux *http.ServeMux, log *slog.Logger, m monitor) {
-	mux.HandleFunc("POST /inbound/{id}", func(w http.ResponseWriter, r *http.Request) {
+	h := func(w http.ResponseWriter, r *http.Request) {
 		id := model.ID(r.PathValue("id"))
 
 		if err := m.ReceiveInbound(r.Context(), id); err != nil {
@@ -25,5 +26,7 @@ func Inbound(mux *http.ServeMux, log *slog.Logger, m monitor) {
 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("OK\n"))
-	})
+	}
+	mux.HandleFunc("GET /inbound/{id}", h)
+	mux.HandleFunc("POST /inbound/{id}", h)
 }
