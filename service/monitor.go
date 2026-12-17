@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -35,14 +36,26 @@ type database interface {
 	DeleteAlert(ctx context.Context, id model.ID) error
 }
 
-// alertSender sends an alert to a human. An error matching [errAlertRejected] means the alert can never
-// be sent.
+// alertSender sends an alert to a human, under an idempotency key, so it's sent only once however many
+// times it's sent under that key. An error matching [errAlertRejected] means the alert can never be sent,
+// [errKeyBusy] that an earlier send under the key is still going on, and [errKeyUnusable] that the alert
+// can't be sent under the key.
 type alertSender interface {
-	SendAlert(ctx context.Context, a model.Alert) error
+	SendAlert(ctx context.Context, a model.Alert, idempotencyKey string) error
 }
 
-// errAlertRejected is matched by the error of an alert that can't be sent, however often it's tried.
-var errAlertRejected = errors.New("alert rejected")
+var (
+	// errAlertRejected is matched by the error of an alert that can't be sent, however often it's tried.
+	errAlertRejected = errors.New("alert rejected")
+
+	// errKeyBusy is matched by the error of an alert sent under an idempotency key while an earlier send
+	// under the key is still going on.
+	errKeyBusy = errors.New("idempotency key busy")
+
+	// errKeyUnusable is matched by the error of an alert sent under an idempotency key it can't be sent
+	// under, for example because an earlier send under the key may have sent it, or sent something else.
+	errKeyUnusable = errors.New("idempotency key unusable")
+)
 
 // Monitor runs the checks, and alerts when one changes between up and down.
 //
@@ -57,6 +70,12 @@ var errAlertRejected = errors.New("alert rejected")
 // switch notices that alerts don't go out. An alert that can never be sent is dropped, so it doesn't hold
 // up the ones after it, but it counts as waiting for as long as the monitor lives. That's in memory only,
 // so a new monitor forgets it.
+//
+// An alert is sent under its ID as the idempotency key, so a resend after a crash doesn't make it go out
+// twice. When the key can't be used, or an earlier send under it has been going on for a minute, the alert
+// is sent under the next key, its ID with "-1", "-2", and so on, accepting that it may go out twice, so a
+// key never holds up the alerts. Which key is next is in memory only, so a new monitor starts again from
+// the ID, and moves past the keys it can't use again.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -108,6 +127,12 @@ type unsentAlert struct {
 	// sent is true once the alert has been sent, or dropped as it can never be sent, but deleting it from
 	// the database failed. Only the deliverer changes it, so the deliverer reads it without holding mu.
 	sent bool
+
+	// key is the number of the idempotency key to send the alert under next, see [idempotencyKey], and
+	// busySince the time an earlier send under it was first found to be still going on, or zero. Only the
+	// deliverer uses them.
+	key       int
+	busySince time.Time
 }
 
 // NewMonitorOptions for [NewMonitor].
@@ -477,8 +502,7 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 		m.mu.Unlock()
 
 		if !a.sent {
-			sendCtx := withParent(ctx, &a.parent)
-			err := m.sender.SendAlert(sendCtx, a.Alert)
+			err := m.sendAlert(ctx, a)
 			rejected := errors.Is(err, errAlertRejected)
 			if err != nil && !rejected {
 				m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
@@ -508,6 +532,47 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 		m.unsent = slices.Delete(m.unsent, i, i+1)
 		m.mu.Unlock()
 	}
+}
+
+// sendAlert under its next idempotency key. If the key can't be used, or an earlier send under it has been
+// going on for at least a minute, it's sent under the key after it right away, up to 3 keys in all, so a
+// key never holds it up for long, and a sender that refuses every key doesn't get one request after the
+// other. Requires deliverLock to be held.
+func (m *Monitor) sendAlert(ctx context.Context, a *unsentAlert) error {
+	ctx = withParent(ctx, &a.parent)
+
+	var err error
+	for range 3 {
+		key := idempotencyKey(a.ID, a.key)
+		err = m.sender.SendAlert(ctx, a.Alert, key)
+		switch {
+		case errors.Is(err, errKeyBusy):
+			now := m.clock.Now()
+			if a.busySince.IsZero() {
+				a.busySince = now
+			}
+			if now.Sub(a.busySince) < time.Minute {
+				return err
+			}
+		case errors.Is(err, errKeyUnusable):
+		default:
+			return err
+		}
+
+		a.key++
+		a.busySince = time.Time{}
+		m.log.Error("Alert can't be sent under its idempotency key, sending it under a new one, so it may go out twice",
+			"alert_id", a.ID, "key", key, "new_key", idempotencyKey(a.ID, a.key), "error", err)
+	}
+	return err
+}
+
+// idempotencyKey number n of the alert with the given ID: the ID, and after that the ID with "-n".
+func idempotencyKey(id model.ID, n int) string {
+	if n == 0 {
+		return string(id)
+	}
+	return fmt.Sprint(id, "-", n)
 }
 
 // withParent span context for a first attempt, if there is one, which is then cleared, so later attempts
