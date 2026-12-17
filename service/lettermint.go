@@ -129,9 +129,8 @@ func idempotencyConflict(span trace.Span, err error) error {
 			} `json:"details"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(apiErr.ResponseBody), &body); err != nil {
-		return errKeyUnusable
-	}
+	// A body that isn't Lettermint's error leaves the details empty, so the key counts as unusable.
+	_ = json.Unmarshal([]byte(apiErr.ResponseBody), &body)
 
 	details := body.Error.Details
 	span.SetAttributes(

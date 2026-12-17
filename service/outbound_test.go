@@ -588,6 +588,40 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		is.Equal(t, 0, len(getAlerts(t, e)))
 	})
 
+	t.Run("gives each idempotency key a minute while Lettermint is still processing it", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingWith(http.StatusConflict)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		// Lettermint has seen the alert's first 3 keys, and a restart starts again from the first
+		tick(t, e)
+		id := string(getAlertID(t, e))
+		is.EqualSlice(t, []string{id, id + "-1", id + "-2"}, e.Lettermint.Keys())
+		e.Restart(t)
+		e.Lettermint.Reset()
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+
+		tick(t, e)
+		is.Equal(t, 4, e.Lettermint.Attempts())
+
+		// The first key has been busy for a minute, so the second is tried, which then gets a minute of its own
+		tick(t, e)
+		is.Equal(t, 6, e.Lettermint.Attempts())
+		tick(t, e)
+		is.Equal(t, 8, e.Lettermint.Attempts())
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		// The fourth key is one Lettermint hasn't seen
+		tick(t, e)
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, id+"-3", emails[0].IdempotencyKey)
+	})
+
 	t.Run("sends the later alerts of a check in order, once an alert's idempotency key is blocked", func(t *testing.T) {
 		t.Parallel()
 
