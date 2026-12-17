@@ -599,3 +599,133 @@ Deciding when the tick reads the pause flag. If it reads it after the deliveries
 
 - Decide whether a rejection should pause the switch until a restart, rather than until any later accepted alert.
 - Agree a spec sentence on when the dead man's switch isn't called.
+
+## Step 6: Tie the dead man's switch to whether alerts go out
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** Do not rename the Rex session. Read your brief at /private/tmp/claude-502/s/161901125328/scratchpad/handoff-builder4/brief.md and follow it.
+
+**Interpretation:** Implement the spec's new dead man's switch rule. A tick skips the call while any alert has waited more than 5 minutes to be sent, whatever the cause, counting alerts found at startup too. An alert Lettermint refuses (400 or 422) is still dropped, so later alerts keep flowing, but it counts as waiting until a restart. Decide how 409 is classified. Validate both email addresses at startup. Keep the span and log signals, with the new reasons. Teach `TestMonitor_alerts` the rule, add example tests, plant a fault for each behaviour, and keep `make test` about as fast.
+
+**Inferred intent:** The switch should mean "uptime can still reach Markus". Step 5's pause ended on any accepted alert, possibly within a minute, and covered only 400 and 422. A revoked key (401) or a long outage was retried forever while the switch said all was well.
+
+### What I did
+
+Commits on `worktree-uptime-monitor`:
+
+- `4f84ad2` is the waiting rule, the sticky rejection, the email validation, and the tests.
+- `3bb2b19` has the fixes from the self-review. A rejected alert now counts as waiting, so it pauses the switch once it's more than 5 minutes old, not from the next tick. The decision happens under one lock. It also has the README.
+
+**The rule.** `Monitor.deadMansSwitchPauseReason` in `/service/monitor.go` runs at the start of `Tick`, before anything is delivered, as in step 5. It returns `"alert rejected"` if the oldest rejected alert's time is more than 5 minutes ago. It returns `"alert waited more than 5 minutes"` if any queued change (`unsaved`) or any saved alert not yet sent (`unsent` with `!sent`) has a time more than 5 minutes ago. Otherwise it returns the empty string. The comparison is strict: exactly 5 minutes still calls the switch.
+
+An alert's wait counts from `model.Alert.Time`, the time of the change it's about. That's the creation time, except for a missed inbound deadline, where it's the deadline, at most about a tick before. I chose it over an in-memory creation time because it survives restarts, so an alert found in the database at startup is measured the same way. It also needs no new column.
+
+**Rejections.** The `rejected atomic.Bool` is gone. `Monitor.rejected time.Time`, under `mu`, holds the time of the oldest alert dropped since the monitor was created, and a restart forgets it. `sendLocked` sets it and `a.sent` in the same critical section. `a.sent` is now written under `mu`, because the pause decision reads it from another goroutine. Only the deliverer writes it, so the deliverer still reads it without the lock.
+
+**409.** It stays an ordinary, retried send failure, like 401, 403, 429, and 5xx. Only 400 and 422 are refusals. Our idempotency key is the alert ID, and the body depends only on the alert and the configured addresses. Lettermint's idempotency page (https://lettermint.co/docs/platform/emails/idempotency.md) lists three causes of a 409:
+
+- a request with that key is still being processed, for example after our 10 s client timeout;
+- the same key came with a different body, which only happens if `SENDER_EMAIL_ADDRESS`, `RECIPIENT_EMAIL_ADDRESS`, or the email text changed between attempts across a restart;
+- an earlier attempt got a 5xx whose outcome Lettermint can't tell. Then every retry gets 409 until the key expires 24 hours after its first use.
+
+None of these says the alert itself is invalid. Dropping the alert could lose one that never went out, and the spec forbids losing alerts but accepts duplicates. Retrying, the first case clears by itself. In the other two, the alert waits until the key expires and is then sent as new, possibly as a duplicate. Meanwhile the 5-minute rule silences the switch. The cost is under "What warrants review". The reasoning is in a comment in `/service/lettermint.go`.
+
+**Spans and logs.** The `uptime.dead_mans_switch` span keeps `uptime.dead_mans_switch.paused`. While paused it gets `uptime.dead_mans_switch.pause_reason` and the error status `paused: <reason>`, and the monitor logs "Not calling dead man's switch" with the reason. A rejection is still recorded on the alert's `lettermint.send` span.
+
+**Config.** `/cmd/app/config.go` checks both addresses with `net/mail.ParseAddress` after the missing-variables check, in a fixed order. A failure gives `SENDER_EMAIL_ADDRESS must be an email address, got "..."`. The raw value is kept, so a display name like `Uptime <uptime@example.com>` still reaches Lettermint.
+
+**Fake Lettermint.** In `/servicetest/service.go`, a wrong token now gets 401 instead of 400, as the real API answers. `SetFailingWith(statusCode)` makes the fake fail with any status, and `SetFailing` now uses it.
+
+**Tests.**
+
+- `/service/lettermint_test.go`: 400 and 422 are rejections. 401, 403, 409, 429, and 502 are failures without `uptime.alert.rejected`, and so is a wrong key.
+- `/service/outbound_test.go`, `TestMonitor_Tick_deadMansSwitch`:
+  - 401 for more than 5 minutes pauses the switch, and sending the alert resumes it from the next tick.
+  - 4 minutes of 500s doesn't pause it.
+  - A change that can't be saved for more than 5 minutes pauses it, because of S3, not Lettermint.
+  - An alert found unsent at startup, 10 minutes old, pauses the first tick even though that tick sends it.
+  - A rejected alert pauses it once it's more than 5 minutes old, even after a later alert is accepted, until a restart.
+- `TestMonitor_Tick_deadMansSwitchSpans` checks the reason attribute for both reasons.
+- `/cmd/app/config_internal_test.go`: five bad values for each address fail, display names are accepted, and `start` fails on a bad address.
+- `TestMonitor_alerts` in `/service/monitor_test.go`:
+  - The model decides before each tick, in `startTick`, from state it already had: the oldest alert Lettermint rejected in this instance, and the times of the alerts the monitor holds. A held alert is either a change that's neither saved nor lost, or a saved alert that wasn't deleted and that Lettermint hasn't answered in this instance.
+  - The "fail" Lettermint mode draws 401, 403, 409, 429, 500, or 503.
+  - The new rule `RuleTickAtAlertAge` ticks at exactly 5 minutes after the oldest waiting or rejected alert, ±1ns.
+  - A change lost to its check's removal is "held", and the model accepts either outcome while only such changes are old (more under "What was tricky").
+
+### Why
+
+The switch is the one signal that reaches Markus when emails don't. It now goes silent for every reason an alert can't go out, and it stays silent long enough for a heartbeat monitor to notice.
+
+### What worked
+
+- The new example tests failed for the stated reasons before the code changed:
+  - The 401 test: `outbound_test.go:747: Expected "6", but got "8"`.
+  - The S3 test: `outbound_test.go:800: Expected "6", but got "7"`.
+  - The startup test: `outbound_test.go:826: Expected "1", but got "2"`.
+  - The rejection test: `outbound_test.go:859: Expected "1", but got "3"`, and after the review change `outbound_test.go:860: Expected "6", but got "1"`.
+  - The span tests: `outbound_test.go:946: Not true … span 1`.
+  - The config tests: `config_internal_test.go:122: expected an error`.
+- Planted faults, each applied with a script and reverted with `git checkout`, and each caught:
+  - Unsaved changes not counted: the S3 example, and the machine's "expected no calls of the dead man's switch, since alert waited more than 5 minutes, but got 1".
+  - No waiting rule at all: three examples, the span test, and the machine.
+  - `>=` instead of `>`: `Expected "2", but got "1"` and others, and the machine.
+  - Sent-but-undeleted alerts counted as waiting: the machine only, with "expected 1 call … but got 0". No example covers it.
+  - Deciding after the tick's deliveries: three examples and the machine.
+  - A later success clearing the rejection: the example and the machine. The machine took 223s, most of it shrinking.
+  - A rejection that pauses at once: the example (`Expected "6", but got "1"`) and the machine.
+  - Rejections never counted: the example, the span test, and the machine.
+  - Keeping the newest rejected time instead of the oldest: the machine at `PBT_FACTOR=5`.
+  - Alerts loaded at startup counted from startup: the startup example.
+  - 409 or 401 classified as rejections: `lettermint_test.go:77: Expected "send failed", but got "alert rejected"`, and the machine.
+  - No email validation: every config subtest.
+- Two model-side plants justify the "held" ambiguity. Treating removed changes as never waiting fails with "expected 1 call … but got 0". Treating them as always waiting fails at 1000 cases with "expected no calls … since held, but got 1". So both outcomes really happen.
+- At 1000 in-memory cases, the statistics:
+  - a tick paused for a waiting alert in 47% of cases;
+  - a tick called the switch while a younger alert waited in 24%;
+  - a tick paused for a rejection in 21%;
+  - the model couldn't tell in 4%.
+- `make test` takes 4.4–5.4s, against 5.4s before. `make lint` is clean. `go test -race` with `PBT_FACTOR=10` passed on `./service` (165s) and `./cmd/app`.
+
+### What didn't work
+
+- My first full run of the service package hung past the 120s tool timeout. It was the old model failing against the new code and shrinking on s4ql, as step 3 saw (358s). I stopped it and updated the model first.
+- My first edit script for the model died on `AssertionError` for the `RemoveCheck` block. I had copied its indentation from a `Read` display and was a tab short. Nothing was written, and I redid it with the right indentation.
+- My first "no waiting rule" plant was `if false && slices.ContainsFunc(m.unsaved, …) || slices.ContainsFunc(m.unsent, …)`. Go binds `&&` tighter than `||`, so it disabled only the unsaved half. It became the "unsaved changes not counted" plant, and I planted the full one separately.
+- A plant for the 409 classification used `strings.Contains` in `/service/lettermint.go`, which doesn't import `strings`: `FAIL app/service [build failed]`. I used `errors.As` with `*lettermint.APIError` instead.
+
+### What I learned
+
+- `lettermint-go` maps 400 to `ErrInvalidRequest`, 401 to `ErrUnauthorized`, 422 to `ErrValidation`, 429 to `ErrRateLimited`, and 5xx to `ErrServerError`, and nothing for 403 or 409. `ErrInvalidRequest` also covers its own validation before sending, which is just as permanent.
+- Lettermint processes a key again as new after an error before any email was queued, such as a validation error. It blocks the key for 24 hours after a 5xx with an unknown outcome.
+- A reference model can't always know the implementation's hidden state, here whether the monitor has found a removed check yet. Allowing either outcome only while that state matters, and showing with plants that both happen, beats both guessing and reaching into internals.
+
+### What was tricky
+
+- **Removed checks.** `RemoveCheck` drops a check's unsaved changes only when saving reaches them. Until then they count as waiting. Whether saving reaches them depends on the database mode. In "outcome unknown" mode an earlier save that returns an error stops the loop. So the model marks such changes "held" until a delivery with saving fully working, or a restart, and accepts either outcome while only held changes are old. `RemoveCheck`'s doc now says they wait until saving gets to them.
+- **Reading the spec.** "An alert Lettermint refuses counts as waiting until uptime restarts." My first version paused from the tick after the rejection, which is how I had read the brief's "keeps the switch silent until the process restarts". Two reviewers from different families read the spec literally: a refused alert is a waiting alert, so it pauses the switch once it's more than 5 minutes old. The spec wins, so the second commit does that. The spec still holds, and so does the brief's "until restart": once paused, it stays paused.
+
+### What warrants review
+
+- **409 can hold up every later alert for up to a day.** This is the single-reviewer finding from Claude, promoted for seriousness. I checked it against `sendLocked`, which stops at the first failed alert, and against Lettermint's docs. After a 5xx with an unknown outcome, or after the sender or recipient changed across a restart, the alert at the head of the queue gets 409 on every retry until its key expires. Every later alert waits behind it. The switch goes silent after 5 minutes, so Markus hears, but a restart doesn't help, since it reloads the same alert with the same key. I kept the classification, because skipping past the alert would reorder a check's emails, and resending under a fresh key would knowingly duplicate. Both are design changes for the lead, listed under "Future work".
+- **Self-review panel:** Claude (fable), OpenAI gpt-6.3-astra at xhigh (codex), and Gemini (agy, configured model). No substitutions. agy reported that `git log` failed in its sandbox and reviewed from the diff. Codex's log says it tried to rename the Rex session and the sandbox refused, so nothing changed. Fixed in `3bb2b19`:
+  - A refusal paused the switch at once, against the spec's "counts as waiting" (consensus, Claude and codex).
+  - `rejected` was read before `mu` and stored apart from `a.sent`, so a tick could see the alert as sent but not yet rejected, and call the switch once (consensus, codex and agy).
+  - Comments in the external test package described the monitor's private retry of removed changes (consensus, codex and agy, `[comments]`). They now point at `RemoveCheck`'s doc, which describes the behaviour.
+  - Single-reviewer nits I fixed because they were cheap: the `mu` comment, a 125-column doc line, and a test comment missing 5xx.
+- **Dropped:**
+  - The display-name address that Lettermint might refuse as a recipient. Single reviewer, minor, and unconfirmed.
+  - The "until a restart" wording in a log line. A nit.
+  - Codex's finding that a removed check's unsaved change keeps the switch paused while saves fail. That's the documented behaviour, and while saves fail, S3 is broken anyway. Dropping the change earlier would bring back step 3's bug 2.
+  - The committed README being stale. It was already fixed in the working tree.
+- **Code to read:** `deadMansSwitchPauseReason` and `sendLocked` in `/service/monitor.go`, the 409 comment in `/service/lettermint.go`, and `pauseReason`, `waiting`, `held`, and `RuleTickAtAlertAge` in `/service/monitor_test.go`.
+- **README:** a `fabrik:writer` sub-agent rewrote the dead man's switch paragraph and the local-run note in `/README.md`. I changed its refusal sentence to the "counts as waiting" rule. `/.env.example` needed nothing.
+
+### Future work
+
+- Decide how a 409 that lasts should be handled. Options: keep it (current); skip the alert while leaving it queued, accepting reordered emails; or resend it under a new key after some time, accepting a likely duplicate. Lettermint's 409 body might tell "still processing" apart from the other cases, but I didn't check.
+- No example test covers a sent-but-undeleted alert not counting as waiting. Only the machine catches that fault.
+- A restart that finds an alert which was sent but never deleted, older than 5 minutes, pauses the first tick, then sends it again and resumes. That's a one-minute gap in the heartbeat, which a heartbeat monitor's grace period should absorb.
