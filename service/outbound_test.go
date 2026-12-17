@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"hegel.dev/go/hegel"
@@ -723,6 +724,151 @@ func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
 
 		is.EqualSlice(t, []string{http.MethodGet, http.MethodGet, http.MethodGet}, e.DeadMansSwitch.Requests())
 	})
+
+	t.Run("stops calling the dead man's switch once an alert has waited more than 5 minutes to be sent, until it's sent", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailingWith(http.StatusUnauthorized)
+
+		// The down alert is created in the first tick, and has waited 5 minutes at the sixth
+		for range 6 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		// At the seventh, it has waited more than 5 minutes
+		tick(t, e)
+		tick(t, e)
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+
+		// Once the alert is sent, the dead man's switch is called again from the next tick on
+		e.Lettermint.SetFailingWith(0)
+		tick(t, e)
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+		tick(t, e)
+		is.Equal(t, 7, len(e.DeadMansSwitch.Requests()))
+	})
+
+	t.Run("keeps calling the dead man's switch while no alert has waited more than 5 minutes to be sent", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+
+		tick(t, e)
+		e.Clock.Advance(4 * time.Minute)
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
+
+		e.Lettermint.SetFailing(false)
+		tick(t, e)
+		tick(t, e)
+		is.Equal(t, 4, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+	})
+
+	t.Run("stops calling the dead man's switch once a change has waited more than 5 minutes to be saved", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		db := &failingDB{Database: e.DB}
+		db.failing.Store(true)
+		e.Monitor = service.NewMonitor(service.NewMonitorOptions{
+			Clock:             e.Clock,
+			DB:                db,
+			DeadMansSwitchURL: e.DeadMansSwitch.URL,
+			Log:               servicetest.NewLogger(t),
+			Sender:            servicetest.NewSender(t, e.Lettermint),
+		})
+		is.NotError(t, e.Monitor.Prepare(t.Context()))
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		for range 7 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+
+		db.failing.Store(false)
+		tick(t, e)
+		tick(t, e)
+		is.Equal(t, 7, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+	})
+
+	t.Run("doesn't call the dead man's switch at the first tick after a restart that finds an alert unsent for more than 5 minutes", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+		tick(t, e)
+		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
+
+		// The instance was gone for a while, and Lettermint works when the next one starts
+		e.Clock.Advance(10 * time.Minute)
+		e.Lettermint.SetFailing(false)
+		e.Restart(t)
+
+		tick(t, e)
+		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+		tick(t, e)
+		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
+	})
+
+	t.Run("counts a rejected alert as waiting until a restart, even if later alerts are sent", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		var healthy atomic.Bool
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		// The down alert is rejected and dropped in the first tick, and a later up alert is sent
+		e.Lettermint.SetRejecting("Down: " + target.URL)
+		tick(t, e)
+		healthy.Store(true)
+		tick(t, e)
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "Up: "+target.URL, emails[0].Subject)
+
+		// The rejected alert has waited 5 minutes at the sixth tick, and more than that from the seventh
+		for range 4 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+		for range 3 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+
+		// A restart forgets it
+		e.Restart(t)
+		tick(t, e)
+		is.Equal(t, 7, len(e.DeadMansSwitch.Requests()))
+	})
+
 }
 
 // rootSpans named the given name.
@@ -779,6 +925,65 @@ func TestMonitor_Tick_outboundSpans(t *testing.T) {
 		is.Equal(t, 1, len(childSpansOf(sr, spans[0], "lettermint.send")))
 		is.Equal(t, 0, len(childSpansOf(sr, spans[1], "lettermint.send")))
 	})
+}
+
+// TestMonitor_Tick_deadMansSwitchSpans doesn't run in parallel, since it records the spans of the global
+// tracer provider.
+func TestMonitor_Tick_deadMansSwitchSpans(t *testing.T) {
+	t.Run("records one root span per tick, which is an error while the dead man's switch isn't called", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetRejecting("Down: " + target.URL)
+
+		tick(t, e)
+		e.Clock.Advance(5 * time.Minute)
+		tick(t, e)
+		e.Restart(t)
+		tick(t, e)
+
+		spans := rootSpans(sr, "uptime.dead_mans_switch")
+		is.Equal(t, 3, len(spans))
+		checkDeadMansSwitchSpans(t, sr, spans, []string{"", "alert rejected", ""})
+	})
+
+	t.Run("records why the dead man's switch isn't called while an alert has waited more than 5 minutes to be sent", func(t *testing.T) {
+		sr := oteltest.NewSpanRecorder(t)
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+
+		tick(t, e)
+		e.Clock.Advance(5 * time.Minute)
+		tick(t, e)
+
+		spans := rootSpans(sr, "uptime.dead_mans_switch")
+		is.Equal(t, 2, len(spans))
+		checkDeadMansSwitchSpans(t, sr, spans, []string{"", "alert waited more than 5 minutes"})
+	})
+}
+
+// checkDeadMansSwitchSpans against why each call was paused, which is empty for a call that wasn't.
+func checkDeadMansSwitchSpans(t *testing.T, sr *tracetest.SpanRecorder, spans []sdktrace.ReadOnlySpan, reasons []string) {
+	t.Helper()
+
+	for i, reason := range reasons {
+		attrs := spans[i].Attributes()
+		is.True(t, oteltest.HasAttribute(attrs, attribute.Bool("uptime.dead_mans_switch.paused", reason != "")), "span", i)
+		if reason != "" {
+			is.True(t, oteltest.HasAttribute(attrs, attribute.String("uptime.dead_mans_switch.pause_reason", reason)), "span", i)
+			is.Equal(t, codes.Error, spans[i].Status().Code)
+			is.Equal(t, 0, len(childSpansOf(sr, spans[i], "GET")))
+			continue
+		}
+		is.True(t, !oteltest.HasAttributeKey(attrs, "uptime.dead_mans_switch.pause_reason"), "span", i)
+		is.Equal(t, codes.Unset, spans[i].Status().Code)
+		is.Equal(t, 1, len(childSpansOf(sr, spans[i], "GET")))
+	}
 }
 
 // failingDB fails to save transitions while failing is true, saves them but returns an error anyway while

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/mail"
 	"net/url"
 	"strings"
 
@@ -26,7 +27,7 @@ type config struct {
 }
 
 // loadConfig from the environment, failing with the names of all required variables that are missing
-// or empty.
+// or empty, or with the first variable that isn't a URL or email address where it must be one.
 func loadConfig() (config, error) {
 	var missing []string
 	required := func(name string) string {
@@ -42,7 +43,7 @@ func loadConfig() (config, error) {
 		bucket:                required("S3_BUCKET_NAME"),
 		cacheDir:              required("DATABASE_CACHE_DIR"),
 		deadMansSwitchURL:     required("DEAD_MANS_SWITCH_URL"),
-		endpoint:              required("AWS_ENDPOINT_URL"),
+		endpoint:              required("AWS_ENDPOINT_URL_S3"),
 		lettermintKey:         required("LETTERMINT_KEY"),
 		pathStyle:             env.GetBoolOrDefault("S3_PATH_STYLE", false),
 		prefix:                required("S3_PREFIX"),
@@ -59,6 +60,15 @@ func loadConfig() (config, error) {
 
 	if u, err := url.Parse(c.deadMansSwitchURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return config{}, errors.Newf("DEAD_MANS_SWITCH_URL must be an http or https URL, got %q", c.deadMansSwitchURL)
+	}
+
+	for _, v := range []struct{ name, value string }{
+		{"SENDER_EMAIL_ADDRESS", c.senderEmailAddress},
+		{"RECIPIENT_EMAIL_ADDRESS", c.recipientEmailAddress},
+	} {
+		if _, err := mail.ParseAddress(v.value); err != nil {
+			return config{}, errors.Newf("%v must be an email address, got %q", v.name, v.value)
+		}
 	}
 
 	return c, nil

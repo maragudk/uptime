@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,245 @@ func TestMonitor_Start(t *testing.T) {
 		cancel()
 		is.NotError(t, <-errs)
 	})
+
+	t.Run("saves and sends what's left when the context is done, like a change recorded while a cancelled tick delivers", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		inbound, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", time.Minute)
+		is.NotError(t, err)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err = e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		sender := &blockingSender{
+			alertSender: servicetest.NewSender(t, e.Lettermint),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		sender.armed.Store(true)
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+
+		// The first tick blocks sending the outbound check's alert, while the inbound check misses its
+		// deadline and is called, which records two changes the tick has to save. Then the tick is cancelled,
+		// and the send fails.
+		waitFor(t, sender.entered, "the first tick to send an alert")
+		e.Clock.Advance(2 * time.Minute)
+		is.NotError(t, m.ReceiveInbound(t.Context(), inbound.ID))
+		cancel()
+		close(sender.release)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 3, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+		is.Equal(t, "Down: Backup", emails[1].Subject)
+		is.Equal(t, "Up: Backup", emails[2].Subject)
+
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 0, len(alerts))
+	})
+
+	t.Run("leaves what's left when the context is done, if the database doesn't serve anymore", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+		m := newMonitorWithSender(t, e, servicetest.NewSender(t, e.Lettermint))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+		waitForAttempts(t, e, 1)
+
+		// Another instance may have taken over, and sends the saved alert itself.
+		is.NotError(t, e.DB.Close())
+		e.Lettermint.SetFailing(false)
+		cancel()
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+		is.Equal(t, 1, e.Lettermint.Attempts())
+	})
+
+	t.Run("gives up on what's left after 5 seconds, when sending an alert hangs", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+		e.Lettermint.SetFailing(true)
+		sender := &hangingSender{alertSender: servicetest.NewSender(t, e.Lettermint), entered: make(chan struct{})}
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+		waitForAttempts(t, e, 1)
+
+		sender.armed.Store(true)
+		cancel()
+		waitFor(t, sender.entered, "the monitor to send the alert that's left")
+		advanceAtTimeout(t, e, 5*time.Second)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		// The alert is still saved, for the next instance to send
+		alerts, err := e.DB.GetAlerts(t.Context())
+		is.NotError(t, err)
+		is.Equal(t, 1, len(alerts))
+	})
+
+	t.Run("gives up on what's left after 5 seconds, when another delivery hangs", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		inbound, err := e.Monitor.AddInboundCheck(t.Context(), "Backup", time.Minute)
+		is.NotError(t, err)
+		// The inbound check is down already, and its alert was sent.
+		alert := model.Alert{ID: model.NewID("a_"), CheckID: inbound.ID, CheckKind: model.KindInbound, CheckName: "Backup",
+			Status: model.StatusDown, Time: e.Clock.Now()}
+		is.NotError(t, e.DB.SaveTransition(t.Context(), inbound.ID, model.StatusDown, alert.Time, alert))
+		is.NotError(t, e.DB.DeleteAlert(t.Context(), alert.ID))
+
+		// The first tick waits in a call of the outbound check's target until it's cancelled.
+		inCall := make(chan struct{})
+		var once sync.Once
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() { close(inCall) })
+			<-r.Context().Done()
+		})
+		_, err = e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		sender := &blockingSender{
+			alertSender: servicetest.NewSender(t, e.Lettermint),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		m := newMonitorWithSender(t, e, sender)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		go func() {
+			errs <- m.Start(ctx)
+		}()
+		waitFor(t, inCall, "the first tick to call the outbound check")
+
+		// An inbound call delivers its change, and hangs sending its alert.
+		sender.armed.Store(true)
+		received := make(chan error, 1)
+		go func() {
+			received <- m.ReceiveInbound(t.Context(), inbound.ID)
+		}()
+		waitFor(t, sender.entered, "the inbound call to send an alert")
+
+		cancel()
+		advanceAtTimeout(t, e, 5*time.Second)
+		is.NotError(t, receive(t, errs, "the monitor to stop"))
+
+		close(sender.release)
+		is.NotError(t, receive(t, received, "the inbound call to return"))
+	})
+}
+
+func newMonitorWithSender(t *testing.T, e *servicetest.Env, sender interface {
+	SendAlert(ctx context.Context, a model.Alert) error
+}) *service.Monitor {
+	t.Helper()
+
+	return service.NewMonitor(service.NewMonitorOptions{
+		Clock:             e.Clock,
+		DB:                e.DB,
+		DeadMansSwitchURL: e.DeadMansSwitch.URL,
+		Log:               servicetest.NewLogger(t),
+		Sender:            sender,
+	})
+}
+
+// hangingSender of alerts which, once armed, blocks every send until its context is done.
+type hangingSender struct {
+	alertSender interface {
+		SendAlert(ctx context.Context, a model.Alert) error
+	}
+	armed   atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (s *hangingSender) SendAlert(ctx context.Context, a model.Alert) error {
+	if s.armed.Load() {
+		s.once.Do(func() { close(s.entered) })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.alertSender.SendAlert(ctx, a)
+}
+
+// waitFor the channel to be closed or receive, failing the test after a generous 10 seconds.
+func waitFor(t *testing.T, c <-chan struct{}, what string) {
+	t.Helper()
+
+	select {
+	case <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for", what)
+	}
+}
+
+// receive from the channel, failing the test after a generous 10 seconds.
+func receive[T any](t *testing.T, c <-chan T, what string) T {
+	t.Helper()
+
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for", what)
+		var zero T
+		return zero
+	}
+}
+
+// waitForAttempts to send emails, until there are at least the given number, failing the test after a
+// generous 10 seconds.
+func waitForAttempts(t *testing.T, e *servicetest.Env, n int) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for e.Lettermint.Attempts() < n {
+		if time.Now().After(deadline) {
+			t.Fatal("fewer than", n, "attempts to send emails within 10 seconds")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// advanceAtTimeout the env's clock by the given duration, once a timeout of that duration is given out,
+// so it ends.
+func advanceAtTimeout(t *testing.T, e *servicetest.Env, d time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Contains(e.Clock.Timeouts(), d) {
+		if time.Now().After(deadline) {
+			t.Fatal("no timeout of", d, "within 10 seconds")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	e.Clock.Advance(d)
 }
 
 func TestMonitor_Tick(t *testing.T) {
@@ -75,9 +315,10 @@ func TestMonitor_Tick(t *testing.T) {
 
 // TestMonitor_alerts checks the alert guarantees of the spec against a reference model, for any sequence
 // of events over a few checks: outbound targets that are up, down, or fail some attempts before
-// answering, inbound calls, time moving past or short of deadlines, Lettermint taking, failing, or
-// rejecting alerts, the database failing to save or delete, or saving without saying so, configuration
-// changes, and restarts on the same database. After every step:
+// answering, inbound calls, time moving past or short of deadlines, Lettermint taking alerts, failing with
+// any status code that isn't about the alert, or rejecting one check's alerts or every alert, the database
+// failing to save or delete, or saving without saying so, configuration changes, and restarts on the same
+// database. After every step:
 //
 //   - every check's status is what the model says, and a restart brings back the status in the database;
 //   - every saved change is one the model made, and saved changes alternate between down and up;
@@ -88,7 +329,10 @@ func TestMonitor_Tick(t *testing.T) {
 //   - once Lettermint takes alerts, every alert the monitor knows is saved reaches it, whether saving and
 //     deleting work or not;
 //   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
-//   - a step that changes nothing writes nothing to the database.
+//   - a step that changes nothing writes nothing to the database;
+//   - a tick calls the dead man's switch once, unless, before the tick, an alert Lettermint rejected in this
+//     instance, or an alert the monitor holds without Lettermint answering it in this instance, had waited
+//     more than 5 minutes since its time, and nothing else calls it.
 //
 // At the end, once the database and Lettermint work, one tick delivers every saved alert, the database
 // agrees with the monitor, and a restart and another tick send nothing and write nothing.
@@ -522,6 +766,10 @@ type modelTransition struct {
 
 	// lost is true for a change the monitor couldn't save before a restart or its check's removal.
 	lost bool
+
+	// held is true for a change lost to its check's removal, which still waits until saving gets to it, see
+	// [service.Monitor.RemoveCheck].
+	held bool
 }
 
 // alertEnv is what the cases of an alert machine share: servers for the targets, Lettermint, and the dead
@@ -557,6 +805,17 @@ type alertMachine struct {
 	instance        int
 	lettermintFails bool
 
+	// rejected is the time of the oldest alert Lettermint rejected in this instance, or zero, which counts
+	// as waiting.
+	rejected time.Time
+
+	// ticking is true during a step that ticks, and pause and maybePause say whether the tick should call
+	// the dead man's switch, see [alertMachine.pauseReason].
+	ticking    bool
+	pause      string
+	maybePause bool
+	waits      bool // at the start of a tick, an alert the monitor holds waits
+
 	answered     int                     // emails answered by Lettermint processed so far, in this case or before
 	lastAnswered map[model.ID]int        // instance in which an alert last reached Lettermint
 	delivered    map[model.ID][]model.ID // per check, alert IDs in the order they first reached Lettermint
@@ -566,6 +825,7 @@ func runAlertMachine(ht *hegel.T, env *alertEnv, b backend) {
 	env.targets.reset()
 	env.lettermint.SetFailing(false)
 	env.lettermint.SetRejecting("")
+	env.lettermint.SetRejectingAll(false)
 
 	m := &alertMachine{
 		t:              ht.T,
@@ -661,15 +921,126 @@ func (m *alertMachine) isSaved(c *modelCheck, tr *modelTransition) bool {
 // step must write nothing to the database. If delivers is true, the step saves and sends what's queued.
 func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()) {
 	before := m.backend.commits()
+	calls := len(m.deadMansSwitch.Requests())
 	run()
 	if after := m.backend.commits(); !writes && after != before {
 		tc.Errorf("expected no commits for a step that changes nothing, but got %v", after-before)
 	}
 	m.checkDeliveries(tc)
+	m.checkDeadMansSwitch(tc, len(m.deadMansSwitch.Requests())-calls)
 	m.checkStatuses(tc)
 	m.checkSaved(tc, delivers)
 	if delivers && !m.lettermintFails {
 		m.checkSent(tc)
+	}
+	// A delivery with saving working gets to every change.
+	if delivers && (m.spy.getMode() == dbHealthy || m.spy.getMode() == dbDeletesFail) {
+		m.forgetHeld()
+	}
+}
+
+// forgetHeld changes of removed checks, which don't wait anymore.
+func (m *alertMachine) forgetHeld() {
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			tr.held = false
+		}
+	}
+}
+
+// startTick in the model, at the clock's time, before the model makes the tick's changes: decide whether
+// the tick calls the dead man's switch, as the monitor does before it does anything else.
+func (m *alertMachine) startTick() {
+	m.ticking = true
+	m.pause, m.maybePause = m.pauseReason()
+	m.waits = len(m.waiting()) > 0
+}
+
+func (m *alertMachine) endTick() {
+	m.ticking, m.pause, m.maybePause, m.waits = false, "", false, false
+}
+
+// pauseReason says why the monitor shouldn't call the dead man's switch now, or is empty if it should: an
+// alert Lettermint rejected in this instance, or an alert the monitor holds, see [alertMachine.waiting],
+// has waited more than 5 minutes since its time. maybe is true if only a change that may or may not still
+// wait has waited that long.
+func (m *alertMachine) pauseReason() (reason string, maybe bool) {
+	now := m.clock.Now()
+	waitedTooLong := func(t time.Time) bool {
+		return now.Sub(t) > 5*time.Minute
+	}
+
+	if !m.rejected.IsZero() && waitedTooLong(m.rejected) {
+		return "alert rejected", false
+	}
+
+	for _, t := range m.waiting() {
+		if waitedTooLong(t) {
+			return "alert waited more than 5 minutes", false
+		}
+	}
+
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			if tr.held && waitedTooLong(tr.since) {
+				maybe = true
+			}
+		}
+	}
+	return "", maybe
+}
+
+// waiting alerts the monitor certainly holds, as their times: changes that aren't saved and aren't lost,
+// and saved alerts that weren't deleted, which Lettermint hasn't answered in this instance.
+func (m *alertMachine) waiting() []time.Time {
+	var times []time.Time
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			if !tr.lost && !m.isSaved(c, tr) {
+				times = append(times, tr.since)
+			}
+		}
+	}
+	for _, a := range m.spy.getSaved() {
+		if _, ok := m.spy.deletedInstance(a.ID); ok {
+			continue
+		}
+		if last, ok := m.lastAnswered[a.ID]; ok && last == m.instance {
+			continue
+		}
+		times = append(times, a.Time)
+	}
+	return times
+}
+
+// checkDeadMansSwitch calls of a step: one for a tick, unless the model decided at its start that the
+// monitor shouldn't call it, and none otherwise. If the model can't tell, either is fine.
+func (m *alertMachine) checkDeadMansSwitch(tc hegel.TestCase, calls int) {
+	if !m.ticking {
+		if calls != 0 {
+			tc.Errorf("expected no calls of the dead man's switch without a tick, but got %v", calls)
+		}
+		return
+	}
+
+	switch {
+	case m.pause != "":
+		tc.Event("a tick didn't call the dead man's switch, since " + m.pause)
+		if calls != 0 {
+			tc.Errorf("expected no calls of the dead man's switch, since %v, but got %v", m.pause, calls)
+		}
+	case m.maybePause:
+		tc.Event("a tick may or may not call the dead man's switch")
+		if calls > 1 {
+			tc.Errorf("expected at most 1 call of the dead man's switch, but got %v", calls)
+		}
+	default:
+		if m.waits {
+			tc.Event("a tick called the dead man's switch while an alert waited at most 5 minutes")
+		}
+		if calls != 1 {
+			tc.Errorf("expected 1 call of the dead man's switch, since no alert was rejected or waited more than 5 minutes, but got %v", calls)
+		}
 	}
 }
 
@@ -778,8 +1149,8 @@ func (m *alertMachine) RuleRemoveCheck(tc hegel.TestCase) {
 		}
 		c.removed = true
 		for _, tr := range c.transitions {
-			if !m.isSaved(c, tr) {
-				tr.lost = true
+			if !tr.lost && !m.isSaved(c, tr) {
+				tr.lost, tr.held = true, true
 			}
 		}
 	})
@@ -803,9 +1174,26 @@ func (m *alertMachine) RuleTickAtDeadline(tc hegel.TestCase) {
 	m.tick(tc)
 }
 
+// RuleTickAtAlertAge ticks when the oldest alert the monitor holds, or the oldest rejected alert, has
+// waited exactly 5 minutes, or a nanosecond less or more.
+func (m *alertMachine) RuleTickAtAlertAge(tc hegel.TestCase) {
+	waiting := m.waiting()
+	if !m.rejected.IsZero() {
+		waiting = append(waiting, m.rejected)
+	}
+	tc.Assume(len(waiting) > 0)
+	at := slices.MinFunc(waiting, time.Time.Compare).Add(5 * time.Minute)
+	at = at.Add(hegel.Draw(tc, hegel.SampledFrom([]time.Duration{-time.Nanosecond, 0, time.Nanosecond})))
+	tc.Assume(at.After(m.clock.Now()))
+	m.clock.Advance(at.Sub(m.clock.Now()))
+	m.tick(tc)
+}
+
 func (m *alertMachine) tick(tc hegel.TestCase) {
 	now := m.clock.Now()
 	pending := m.pending()
+	m.startTick()
+	defer m.endTick()
 
 	var changed bool
 	for _, c := range m.live("") {
@@ -876,20 +1264,27 @@ func (m *alertMachine) RuleSetDatabaseMode(tc hegel.TestCase) {
 }
 
 func (m *alertMachine) RuleSetLettermintMode(tc hegel.TestCase) {
-	switch hegel.Draw(tc, hegel.SampledFrom([]string{"accept", "fail", "reject"})) {
+	switch hegel.Draw(tc, hegel.SampledFrom([]string{"accept", "fail", "reject", "reject all"})) {
 	case "accept":
 		m.lettermintFails = false
 		m.lettermint.SetFailing(false)
 		m.lettermint.SetRejecting("")
+		m.lettermint.SetRejectingAll(false)
 	case "fail":
+		// A wrong key, a missing feature, an idempotency conflict, a rate limit, or Lettermint's own trouble.
 		m.lettermintFails = true
-		m.lettermint.SetFailing(true)
+		m.lettermint.SetFailingWith(hegel.Draw(tc, hegel.SampledFrom([]int{401, 403, 409, 429, 500, 503})))
 	case "reject":
 		c := m.pick(tc, "")
 		prefix := hegel.Draw(tc, hegel.SampledFrom([]string{"Down: ", "Up: "}))
 		m.lettermintFails = false
 		m.lettermint.SetFailing(false)
+		m.lettermint.SetRejectingAll(false)
 		m.lettermint.SetRejecting(prefix + c.Name)
+	case "reject all":
+		m.lettermintFails = false
+		m.lettermint.SetFailing(false)
+		m.lettermint.SetRejectingAll(true)
 	}
 }
 
@@ -904,6 +1299,8 @@ func (m *alertMachine) RuleRestart(tc hegel.TestCase) {
 func (m *alertMachine) restart(tc hegel.TestCase) {
 	m.spy.restart(m.backend.restart())
 	m.instance++
+	m.rejected = time.Time{}
+	m.forgetHeld()
 
 	now := m.clock.Now()
 	saved := m.spy.getSaved()
@@ -1029,6 +1426,12 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 		if e.Rejected {
 			tc.Event("an alert was rejected")
 		}
+		if !m.rejected.IsZero() && !e.Rejected {
+			tc.Event("an alert was sent after an alert was rejected")
+		}
+		if e.Rejected && (m.rejected.IsZero() || a.Time.Before(m.rejected)) {
+			m.rejected = a.Time
+		}
 		if last, ok := m.lastAnswered[id]; ok {
 			tc.Event("an alert reached Lettermint again after a restart")
 			if last == m.instance {
@@ -1055,6 +1458,7 @@ func (m *alertMachine) settle(ht *hegel.T) {
 	m.spy.setMode(dbHealthy)
 	m.lettermint.SetFailing(false)
 	m.lettermint.SetRejecting("")
+	m.lettermint.SetRejectingAll(false)
 	m.tickAfter(ht, time.Second)
 
 	for _, a := range m.spy.getSaved() {
@@ -1085,12 +1489,14 @@ func (m *alertMachine) settle(ht *hegel.T) {
 
 	answered := len(m.lettermint.Answered())
 	m.RuleRestart(ht)
+	m.clock.Advance(time.Second)
+	m.startTick()
 	m.step(ht, false, true, func() {
-		m.clock.Advance(time.Second)
 		if err := m.monitor.Tick(context.Background()); err != nil {
 			ht.Fatal(err)
 		}
 	})
+	m.endTick()
 	if got := len(m.lettermint.Answered()); got != answered {
 		ht.Fatalf("expected no emails after a restart and a tick, but got %v", got-answered)
 	}

@@ -84,11 +84,16 @@ func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert) error {
 		Send()
 	if err != nil {
 		span.RecordError(err)
-		span.SetStatus(codes.Error, "send failed")
-		// Lettermint answers a request it will never accept with 400 or 422.
+		// Lettermint answers a request it will never accept with 400 or 422. Anything else may pass later: 401
+		// and 403 are about the account, 429 is about the rate of sends, 5xx about Lettermint, and 409 about an
+		// earlier request with the same idempotency key, which Lettermint is still processing, which had
+		// another sender or recipient, or whose outcome it can't tell, until the key expires a day after.
 		if errors.Is(err, lettermint.ErrInvalidRequest) || errors.Is(err, lettermint.ErrValidation) {
+			span.SetAttributes(attribute.Bool("uptime.alert.rejected", true))
+			span.SetStatus(codes.Error, "alert rejected")
 			return errors.Join(errAlertRejected, err)
 		}
+		span.SetStatus(codes.Error, "send failed")
 		return errors.Wrap(err, "error sending alert email")
 	}
 

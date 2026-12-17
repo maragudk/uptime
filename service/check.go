@@ -96,7 +96,7 @@ func (m *Monitor) ChangeInboundCheck(ctx context.Context, id model.ID, name stri
 }
 
 // RemoveCheck with the given ID, of either kind. Its saved alerts are still sent, but a change of it that
-// isn't saved yet is dropped.
+// isn't saved yet is dropped once saving gets to it, and waits to be sent until then, see [Monitor].
 // Returns [model.ErrCheckNotFound] if there is no check with the ID.
 func (m *Monitor) RemoveCheck(ctx context.Context, id model.ID) error {
 	if !m.Ready() {
