@@ -237,19 +237,30 @@ func (c *Counter) SetStatusCode(statusCode int) {
 	c.statusCode = statusCode
 }
 
-// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, and those it
-// rejects.
+// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, those it
+// rejects, and those it sends but answers with an error.
+//
+// Like Lettermint, it remembers every idempotency key it gets. It answers a send under a key it has
+// blocked with 409 Conflict, see [Lettermint.SetFailingAfterSending], and so it does for every key it
+// has seen before while it's conflicting, see [Lettermint.SetConflicting]. Unlike Lettermint, it keeps an
+// email sent again under a key it accepted before as another email.
 type Lettermint struct {
 	*httptest.Server
-	mu           sync.Mutex
-	answered     []Email
-	attempts     int
-	failingWith  int
-	rejecting    string
-	rejectingAll bool
+	mu                  sync.Mutex
+	answered            []Email
+	attempts            int
+	blocked             map[string]bool
+	conflicting         string
+	conflictingUnknown  bool
+	failingAfterSending bool
+	failingWith         int
+	keys                []string
+	rejecting           string
+	rejectingAll        bool
+	seen                map[string]bool
 }
 
-// Email answered by the fake [Lettermint], which accepted or rejected it.
+// Email answered by the fake [Lettermint], which accepted or rejected it, or sent it but failed.
 type Email struct {
 	From           string
 	To             []string
@@ -259,13 +270,17 @@ type Email struct {
 
 	// Rejected is true for an email the fake answered with 422 Unprocessable Entity.
 	Rejected bool
+
+	// Failed is true for an email the fake sent, but answered with 500 Internal Server Error, see
+	// [Lettermint.SetFailingAfterSending].
+	Failed bool
 }
 
 // NewLettermint fake. It's closed when the test ends.
 func NewLettermint(t testing.TB) *Lettermint {
 	t.Helper()
 
-	l := &Lettermint{}
+	l := &Lettermint{blocked: map[string]bool{}, seen: map[string]bool{}}
 	l.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -282,8 +297,24 @@ func NewLettermint(t testing.TB) *Lettermint {
 			return
 		}
 
+		key := r.Header.Get("Idempotency-Key")
+		seen := l.seen[key]
+		if key != "" && !seen {
+			l.seen[key] = true
+			l.keys = append(l.keys, key)
+		}
+
 		if l.failingWith != 0 {
 			http.Error(w, `{"message":"oh no"}`, l.failingWith)
+			return
+		}
+
+		switch {
+		case l.blocked[key]:
+			writeConflict(w, "concurrent_idempotent_requests", true)
+			return
+		case seen && l.conflicting != "":
+			writeConflict(w, l.conflicting, l.conflictingUnknown)
 			return
 		}
 
@@ -293,7 +324,17 @@ func NewLettermint(t testing.TB) *Lettermint {
 			return
 		}
 
-		e.IdempotencyKey = r.Header.Get("Idempotency-Key")
+		e.IdempotencyKey = key
+
+		if l.failingAfterSending {
+			e.Failed = true
+			l.answered = append(l.answered, e)
+			if key != "" {
+				l.blocked[key] = true
+			}
+			http.Error(w, `{"message":"Server Error"}`, http.StatusInternalServerError)
+			return
+		}
 
 		if l.rejectingAll || (l.rejecting != "" && e.Subject == l.rejecting) {
 			e.Rejected = true
@@ -311,7 +352,7 @@ func NewLettermint(t testing.TB) *Lettermint {
 	return l
 }
 
-// Emails accepted so far.
+// Emails accepted so far, and sent but answered with an error.
 func (l *Lettermint) Emails() []Email {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -325,7 +366,7 @@ func (l *Lettermint) Emails() []Email {
 	return emails
 }
 
-// Answered emails so far, accepted or rejected, in the order they arrived.
+// Answered emails so far, accepted, rejected, or sent but failed, in the order they arrived.
 func (l *Lettermint) Answered() []Email {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -370,4 +411,61 @@ func (l *Lettermint) SetFailingWith(statusCode int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.failingWith = statusCode
+}
+
+// SetConflicting so the fake answers every send under an idempotency key it has seen before with 409
+// Conflict, with the given reason, and saying whether the outcome of the earlier request is unknown. The
+// empty reason stops it.
+func (l *Lettermint) SetConflicting(reason string, outcomeUnknown bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.conflicting = reason
+	l.conflictingUnknown = outcomeUnknown
+}
+
+// SetFailingAfterSending so the fake sends every email, but answers with 500 Internal Server Error, and
+// blocks its idempotency key, as Lettermint does when it can't tell whether it sent the email. It answers
+// every later send under a blocked key with 409 Conflict, even after it stops failing.
+func (l *Lettermint) SetFailingAfterSending(failing bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failingAfterSending = failing
+}
+
+// Reset the fake, so it takes every email, except under the idempotency keys it has blocked, which it
+// remembers like the keys it has seen.
+func (l *Lettermint) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.conflicting = ""
+	l.conflictingUnknown = false
+	l.failingAfterSending = false
+	l.failingWith = 0
+	l.rejecting = ""
+	l.rejectingAll = false
+}
+
+// Keys the fake has seen so far, in the order it first saw them.
+func (l *Lettermint) Keys() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.keys...)
+}
+
+// writeConflict answers with 409 Conflict for an idempotency key, like Lettermint does.
+func writeConflict(w http.ResponseWriter, reason string, outcomeUnknown bool) {
+	body, _ := json.Marshal(map[string]any{
+		"message": "Idempotency conflict.",
+		"error": map[string]any{
+			"code":    "IDEMPOTENCY_CONFLICT",
+			"message": "Idempotency conflict.",
+			"details": map[string]any{
+				"reason":          reason,
+				"outcome_unknown": outcomeUnknown,
+			},
+		},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_, _ = w.Write(body)
 }

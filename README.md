@@ -11,7 +11,7 @@ Made with ✨sparkles✨ by [maragu](https://www.maragu.dev/): independent softw
 
 ## What it does
 
-An outbound check calls its URL once a minute. A failed call is retried, up to 3 attempts in all, and the check goes down only when all 3 fail. An inbound check expects POSTs to `/inbound/{id}`, and goes down when none arrives within its interval plus 10% slack. Each change between up and down sends one email.
+An outbound check calls its URL once a minute. A failed call is retried, up to 3 attempts in all, and the check goes down only when all 3 fail. An inbound check expects POSTs to `/inbound/{id}`, and goes down when none arrives within its interval plus 10% slack. Each change between up and down sends one email. If Lettermint answers 409 or fails after it may have sent it, the email can arrive twice.
 
 uptime also calls a dead man's switch URL once a minute, such as a BetterStack heartbeat, so you hear when uptime itself stops. It stops calling the URL while any alert has waited more than 5 minutes to be sent, whatever holds the alert up, so you hear when alerts don't go out either. The wait counts from the time of the change the alert is about, also for alerts uptime finds in the database when it starts. When Lettermint refuses an alert for good, answering 400 or 422, uptime drops that alert so later alerts still go out, but counts it as waiting until uptime restarts.
 

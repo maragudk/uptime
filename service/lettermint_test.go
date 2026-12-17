@@ -33,7 +33,7 @@ func TestLettermint_SendAlert(t *testing.T) {
 		lettermint := servicetest.NewLettermint(t)
 		lettermint.SetRejecting("Down: Backup")
 
-		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert)
+		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert, "a_123")
 		is.True(t, err != nil, "expected an error")
 
 		spans := rootSpans(sr, "lettermint.send")
@@ -51,7 +51,7 @@ func TestLettermint_SendAlert(t *testing.T) {
 		lettermint := servicetest.NewLettermint(t)
 		lettermint.SetFailingWith(http.StatusBadRequest)
 
-		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert)
+		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert, "a_123")
 		is.True(t, err != nil, "expected an error")
 
 		spans := rootSpans(sr, "lettermint.send")
@@ -61,21 +61,70 @@ func TestLettermint_SendAlert(t *testing.T) {
 	})
 
 	// Lettermint answers a missing or wrong key with 401, a feature the account doesn't have with 403, an
-	// idempotency key it's still processing, or can't tell whether it sent, with 409, too many sends with
-	// 429, and its own trouble with 5xx. None of them is about the alert itself, so it may be sent later.
+	// idempotency key it got before with 409, too many sends with 429, and its own trouble with 5xx. None of
+	// them is about the alert itself, so it may be sent later.
 	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusConflict, http.StatusTooManyRequests, http.StatusBadGateway} {
 		t.Run("records an alert Lettermint answers with "+fmt.Sprint(statusCode)+" as failed, but not rejected", func(t *testing.T) {
 			sr := oteltest.NewSpanRecorder(t)
 			lettermint := servicetest.NewLettermint(t)
 			lettermint.SetFailingWith(statusCode)
 
-			err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert)
+			err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert, "a_123")
 			is.True(t, err != nil, "expected an error")
 
 			spans := rootSpans(sr, "lettermint.send")
 			is.Equal(t, 1, len(spans))
 			is.Equal(t, "send failed", spans[0].Status().Description)
 			is.True(t, !oteltest.HasAttributeKey(spans[0].Attributes(), "uptime.alert.rejected"))
+		})
+	}
+
+	t.Run("sends under the given idempotency key", func(t *testing.T) {
+		lettermint := servicetest.NewLettermint(t)
+
+		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert, "a_123-2")
+		is.NotError(t, err)
+
+		emails := lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "a_123-2", emails[0].IdempotencyKey)
+	})
+
+	// Lettermint answers a send under an idempotency key it got before with 409 if it's still processing the
+	// earlier request, can't tell whether that one sent the email, or the earlier one had another body.
+	conflicts := []struct {
+		reason         string
+		outcomeUnknown bool
+	}{
+		{reason: "concurrent_idempotent_requests", outcomeUnknown: false},
+		{reason: "concurrent_idempotent_requests", outcomeUnknown: true},
+		{reason: "invalid_idempotent_request", outcomeUnknown: false},
+	}
+	for _, c := range conflicts {
+		t.Run("records an idempotency conflict for "+c.reason+" with outcome_unknown "+fmt.Sprint(c.outcomeUnknown)+" on its span, as failed, but not rejected", func(t *testing.T) {
+			sr := oteltest.NewSpanRecorder(t)
+			lettermint := servicetest.NewLettermint(t)
+			lettermint.SetFailing(true)
+			sender := servicetest.NewSender(t, lettermint)
+			err := sender.SendAlert(t.Context(), alert, "a_123")
+			is.True(t, err != nil, "expected an error")
+
+			lettermint.SetFailing(false)
+			lettermint.SetConflicting(c.reason, c.outcomeUnknown)
+
+			err = sender.SendAlert(t.Context(), alert, "a_123")
+			is.True(t, err != nil, "expected an error")
+			is.Equal(t, 0, len(lettermint.Emails()))
+
+			spans := rootSpans(sr, "lettermint.send")
+			is.Equal(t, 2, len(spans))
+			is.True(t, !oteltest.HasAttributeKey(spans[0].Attributes(), "lettermint.conflict.reason"))
+			is.Equal(t, "send failed", spans[1].Status().Description)
+			attrs := spans[1].Attributes()
+			is.True(t, oteltest.HasAttribute(attrs, attribute.String("lettermint.idempotency_key", "a_123")))
+			is.True(t, oteltest.HasAttribute(attrs, attribute.String("lettermint.conflict.reason", c.reason)))
+			is.True(t, oteltest.HasAttribute(attrs, attribute.Bool("lettermint.conflict.outcome_unknown", c.outcomeUnknown)))
+			is.True(t, !oteltest.HasAttributeKey(attrs, "uptime.alert.rejected"))
 		})
 	}
 
@@ -90,7 +139,7 @@ func TestLettermint_SendAlert(t *testing.T) {
 		})
 		is.NotError(t, err)
 
-		err = sender.SendAlert(t.Context(), alert)
+		err = sender.SendAlert(t.Context(), alert, "a_123")
 		is.True(t, err != nil, "expected an error")
 
 		spans := rootSpans(sr, "lettermint.send")
@@ -104,7 +153,7 @@ func TestLettermint_SendAlert(t *testing.T) {
 		lettermint := servicetest.NewLettermint(t)
 		lettermint.SetFailing(true)
 
-		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert)
+		err := servicetest.NewSender(t, lettermint).SendAlert(t.Context(), alert, "a_123")
 		is.True(t, err != nil, "expected an error")
 
 		spans := rootSpans(sr, "lettermint.send")

@@ -47,6 +47,26 @@ func status(code int) http.HandlerFunc {
 	}
 }
 
+// getAlerts unsent in the env's database.
+func getAlerts(t *testing.T, e *servicetest.Env) []model.Alert {
+	t.Helper()
+
+	alerts, err := e.DB.GetAlerts(t.Context())
+	is.NotError(t, err)
+	return alerts
+}
+
+// getAlertID of the one unsent alert in the env's database.
+func getAlertID(t *testing.T, e *servicetest.Env) model.ID {
+	t.Helper()
+
+	alerts := getAlerts(t, e)
+	if len(alerts) != 1 {
+		t.Fatal("expected 1 unsent alert, but got", len(alerts))
+	}
+	return alerts[0].ID
+}
+
 // tick the monitor of the env once, and advance its clock a minute after that.
 func tick(t *testing.T, e *servicetest.Env) {
 	t.Helper()
@@ -453,6 +473,276 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		is.Equal(t, 0, len(alerts))
 	})
 
+	t.Run("sends an alert under a new idempotency key at once, when Lettermint got its key with another email", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailing(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := getAlertID(t, e)
+
+		e.Lettermint.SetFailing(false)
+		e.Lettermint.SetConflicting("invalid_idempotent_request", false)
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+		is.Equal(t, string(id)+"-1", emails[0].IdempotencyKey)
+		is.EqualSlice(t, []string{string(id), string(id) + "-1"}, e.Lettermint.Keys())
+		is.Equal(t, 0, len(getAlerts(t, e)))
+
+		for range 3 {
+			tick(t, e)
+		}
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+	})
+
+	t.Run("sends an alert again under a new idempotency key, when Lettermint can't tell whether it sent it, also after a restart", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingAfterSending(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := getAlertID(t, e)
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+
+		// After the restart, the alert's own key is still blocked, so it's sent under the next one at once
+		e.Lettermint.Reset()
+		e.Restart(t)
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 2, len(emails), "a duplicate, which is allowed")
+		is.Equal(t, "Down: "+target.URL, emails[1].Subject)
+		is.Equal(t, string(id)+"-1", emails[1].IdempotencyKey)
+		is.Equal(t, 0, len(getAlerts(t, e)))
+
+		for range 3 {
+			tick(t, e)
+		}
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+		is.Equal(t, 3, e.Lettermint.Attempts())
+	})
+
+	t.Run("keeps an alert's idempotency key while Lettermint is still processing it, and sends under it once it's done", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailing(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := getAlertID(t, e)
+
+		e.Lettermint.SetFailing(false)
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+		tick(t, e)
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		e.Lettermint.SetConflicting("", false)
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, string(id), emails[0].IdempotencyKey)
+		is.EqualSlice(t, []string{string(id)}, e.Lettermint.Keys())
+	})
+
+	t.Run("sends an alert under a new idempotency key, once Lettermint has said for a minute that it's still processing its key", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailing(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := getAlertID(t, e)
+
+		e.Lettermint.SetFailing(false)
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+		e.Clock.Advance(time.Minute - time.Nanosecond)
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+		is.EqualSlice(t, []string{string(id)}, e.Lettermint.Keys())
+
+		e.Clock.Advance(time.Nanosecond)
+		is.NotError(t, e.Monitor.Tick(t.Context()))
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, string(id)+"-1", emails[0].IdempotencyKey)
+		is.Equal(t, 0, len(getAlerts(t, e)))
+	})
+
+	t.Run("gives an idempotency key a new minute when Lettermint is processing it again, after another answer", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailing(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := string(getAlertID(t, e))
+
+		e.Lettermint.SetFailing(false)
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+		tick(t, e)
+		e.Lettermint.SetFailing(true)
+		tick(t, e)
+		e.Lettermint.SetFailing(false)
+		tick(t, e)
+
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+		is.EqualSlice(t, []string{id}, e.Lettermint.Keys())
+	})
+
+	t.Run("gives each idempotency key a minute while Lettermint is still processing it", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingWith(http.StatusConflict)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		// Lettermint has seen the alert's first 3 keys, and a restart starts again from the first
+		tick(t, e)
+		id := string(getAlertID(t, e))
+		is.EqualSlice(t, []string{id, id + "-1", id + "-2"}, e.Lettermint.Keys())
+		e.Restart(t)
+		e.Lettermint.Reset()
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+
+		tick(t, e)
+		is.Equal(t, 4, e.Lettermint.Attempts())
+
+		// The first key has been busy for a minute, so the second is tried, which then gets a minute of its own
+		tick(t, e)
+		is.Equal(t, 6, e.Lettermint.Attempts())
+		tick(t, e)
+		is.Equal(t, 8, e.Lettermint.Attempts())
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+
+		// The fourth key is one Lettermint hasn't seen
+		tick(t, e)
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, id+"-3", emails[0].IdempotencyKey)
+	})
+
+	t.Run("waits a minute before a new idempotency key while Lettermint keeps failing after sending, and twice as long for each key after that", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingAfterSending(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		start := e.Clock.Now()
+		tickAt := func(d time.Duration) {
+			t.Helper()
+			e.Clock.Advance(start.Add(d).Sub(e.Clock.Now()))
+			is.NotError(t, e.Monitor.Tick(t.Context()))
+		}
+
+		tickAt(0)
+		id := string(getAlertID(t, e))
+		tickAt(time.Minute - time.Nanosecond)
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+
+		tickAt(time.Minute)
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+
+		tickAt(3*time.Minute - time.Nanosecond)
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+
+		tickAt(3 * time.Minute)
+		tickAt(7*time.Minute - time.Nanosecond)
+		is.Equal(t, 3, len(e.Lettermint.Emails()))
+
+		tickAt(7 * time.Minute)
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 4, len(emails))
+		is.EqualSlice(t, []string{id, id + "-1", id + "-2", id + "-3"}, e.Lettermint.Keys())
+	})
+
+	t.Run("sends the later alerts of a check in order, once an alert's idempotency key is blocked", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingAfterSending(true)
+		var healthy atomic.Bool
+		target, _ := newTarget(t, func(w http.ResponseWriter, r *http.Request) {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		down := getAlertID(t, e)
+
+		e.Lettermint.Reset()
+		healthy.Store(true)
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 3, len(emails))
+		is.Equal(t, "Down: "+target.URL, emails[0].Subject)
+		is.Equal(t, string(down), emails[0].IdempotencyKey)
+		is.Equal(t, "Down: "+target.URL, emails[1].Subject)
+		is.Equal(t, string(down)+"-1", emails[1].IdempotencyKey)
+		is.Equal(t, "Up: "+target.URL, emails[2].Subject)
+		is.True(t, !strings.HasPrefix(emails[2].IdempotencyKey, string(down)), "the up alert has a key of its own")
+		is.Equal(t, 0, len(getAlerts(t, e)))
+	})
+
+	t.Run("tries at most 3 idempotency keys for an alert per delivery, while Lettermint answers 409 to every one", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingWith(http.StatusConflict)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := string(getAlertID(t, e))
+		is.Equal(t, 3, e.Lettermint.Attempts())
+		is.EqualSlice(t, []string{id, id + "-1", id + "-2"}, e.Lettermint.Keys())
+
+		tick(t, e)
+		is.Equal(t, 6, e.Lettermint.Attempts())
+
+		e.Lettermint.Reset()
+		tick(t, e)
+
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 1, len(emails))
+		is.Equal(t, id+"-6", emails[0].IdempotencyKey)
+		is.Equal(t, 7, e.Lettermint.Attempts())
+	})
+
 	t.Run("keeps changes it fails to save, and saves and sends them in order once it can", func(t *testing.T) {
 		t.Parallel()
 
@@ -694,20 +984,20 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 // Later sends go through.
 type blockingSender struct {
 	alertSender interface {
-		SendAlert(ctx context.Context, a model.Alert) error
+		SendAlert(ctx context.Context, a model.Alert, idempotencyKey string) error
 	}
 	armed   atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (s *blockingSender) SendAlert(ctx context.Context, a model.Alert) error {
+func (s *blockingSender) SendAlert(ctx context.Context, a model.Alert, idempotencyKey string) error {
 	if s.armed.CompareAndSwap(true, false) {
 		close(s.entered)
 		<-s.release
 		return errors.New("oh no")
 	}
-	return s.alertSender.SendAlert(ctx, a)
+	return s.alertSender.SendAlert(ctx, a, idempotencyKey)
 }
 
 func TestMonitor_Tick_deadMansSwitch(t *testing.T) {

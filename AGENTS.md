@@ -6,7 +6,7 @@ Agent memory for this project. Use the `memory` skill before adding, changing, o
 
 ### Agents ship on their own
 
-On 2026-12-16 Markus said agents own the code here: they may commit, push, open PRs, and merge them without asking, and decide themselves when a change needs a PR and when it can go straight to `main`. He wants the finished app, not check-ins. My interpretation: this doesn't cover `docs/spec.md`, which still changes only with his agreement on the wording.
+On 2026-12-16 Markus said agents own the code here: they may commit, push, open PRs, and merge them without asking, and decide themselves when a change needs a PR and when it can go straight to `main`. He wants the finished app, not check-ins. On 2026-12-17 he repeated it ("Remember, you own the code") when asked to approve a specific merge, and then explicitly allowed recording here that this standing grant replaces the git skill's rule of a per-PR "merge #N" instruction in this repo. All checks must still pass before a merge. My interpretation: this doesn't cover `docs/spec.md`, which still changes only with his agreement on the wording.
 
 ### Bump Go dependencies only when govulncheck says so
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -63,11 +64,13 @@ func NewLettermint(opts NewLettermintOptions) (*Lettermint, error) {
 	}, nil
 }
 
-// SendAlert by email. The alert's ID is the idempotency key, so Lettermint sends an alert only once
-// within a day, however many times it's sent. An alert Lettermint will never accept gives an error that
-// matches [errAlertRejected].
-func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert) error {
+// SendAlert by email, under the given idempotency key, so Lettermint sends it only once within a day,
+// however many times it's sent under that key. An alert Lettermint will never accept gives an error that
+// matches [errAlertRejected]. A key Lettermint is still processing an earlier request with gives one that
+// matches [errKeyBusy], and a key it won't send this email under gives one that matches [errKeyUnusable].
+func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert, idempotencyKey string) error {
 	ctx, span := l.tracer.Start(ctx, "lettermint.send", trace.WithAttributes(
+		attribute.String("lettermint.idempotency_key", idempotencyKey),
 		attribute.String("uptime.alert.id", string(a.ID)),
 		attribute.String("uptime.alert.status", string(a.Status)),
 		attribute.String("uptime.check.id", string(a.CheckID)),
@@ -80,25 +83,65 @@ func (l *Lettermint) SendAlert(ctx context.Context, a model.Alert) error {
 		To(l.to).
 		Subject(subject).
 		Text(text).
-		IdempotencyKey(string(a.ID)).
+		IdempotencyKey(idempotencyKey).
 		Send()
 	if err != nil {
 		span.RecordError(err)
 		// Lettermint answers a request it will never accept with 400 or 422. Anything else may pass later: 401
-		// and 403 are about the account, 429 is about the rate of sends, 5xx about Lettermint, and 409 about an
-		// earlier request with the same idempotency key, which Lettermint is still processing, which had
-		// another sender or recipient, or whose outcome it can't tell, until the key expires a day after.
+		// and 403 are about the account, 429 is about the rate of sends, 5xx about Lettermint, and 409 about the
+		// idempotency key, see [idempotencyConflict].
 		if errors.Is(err, lettermint.ErrInvalidRequest) || errors.Is(err, lettermint.ErrValidation) {
 			span.SetAttributes(attribute.Bool("uptime.alert.rejected", true))
 			span.SetStatus(codes.Error, "alert rejected")
 			return errors.Join(errAlertRejected, err)
 		}
 		span.SetStatus(codes.Error, "send failed")
+		if keyErr := idempotencyConflict(span, err); keyErr != nil {
+			return errors.Join(keyErr, err)
+		}
 		return errors.Wrap(err, "error sending alert email")
 	}
 
 	span.SetAttributes(attribute.String("lettermint.message_id", res.MessageID))
 	return nil
+}
+
+// idempotencyConflict returns [errKeyBusy] or [errKeyUnusable] for an error that is Lettermint's 409
+// Conflict about an idempotency key, recording its reason on the span, and nil for any other error.
+//
+// Lettermint answers 409 with the reason concurrent_idempotent_requests while it's still processing an
+// earlier request with the key, which ends shortly, so the key is busy. With the same reason and
+// outcome_unknown, an earlier request with the key failed after its email may have been sent, and with the
+// reason invalid_idempotent_request, the key came with another email before, which happens when the sender
+// or recipient changed. Both block the key until it expires a day after its first use, so it's unusable,
+// and so is a key of any other 409.
+func idempotencyConflict(span trace.Span, err error) error {
+	var apiErr *lettermint.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		return nil
+	}
+
+	var body struct {
+		Error struct {
+			Details struct {
+				Reason         string `json:"reason"`
+				OutcomeUnknown bool   `json:"outcome_unknown"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(apiErr.ResponseBody), &body); err != nil {
+		return errKeyUnusable
+	}
+
+	details := body.Error.Details
+	span.SetAttributes(
+		attribute.String("lettermint.conflict.reason", details.Reason),
+		attribute.Bool("lettermint.conflict.outcome_unknown", details.OutcomeUnknown),
+	)
+	if details.Reason == "concurrent_idempotent_requests" && !details.OutcomeUnknown {
+		return errKeyBusy
+	}
+	return errKeyUnusable
 }
 
 // composeAlert into an email subject and plain text body.
