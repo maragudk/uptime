@@ -317,7 +317,9 @@ func TestMonitor_Tick(t *testing.T) {
 // TestMonitor_alerts checks the alert guarantees of the spec against a reference model, for any sequence
 // of events over a few checks: outbound targets that are up, down, or fail some attempts before
 // answering, inbound calls, time moving past or short of deadlines, Lettermint taking alerts, failing with
-// any status code that isn't about the alert, or rejecting one check's alerts or every alert, the database
+// any status code that isn't about the alert, sending alerts but failing all the same, which blocks their
+// idempotency keys, answering 409 for every key it has seen with each reason, or rejecting one check's
+// alerts or every alert, the database
 // failing to save or delete, or saving without saying so, configuration changes, and restarts on the same
 // database. After every step:
 //
@@ -328,15 +330,19 @@ func TestMonitor_Tick(t *testing.T) {
 //   - every alert that reaches Lettermint was saved first, with the same content, and each check's alerts
 //     reach Lettermint in the order they were saved, without gaps;
 //   - once Lettermint takes alerts, every alert the monitor knows is saved reaches it, whether saving and
-//     deleting work or not;
-//   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
+//     deleting work or not, unless a send failed in this instance, since then the monitor may wait before
+//     it moves on to a new idempotency key, or Lettermint has seen 3 keys of an alert;
+//   - each alert's idempotency keys reach Lettermint in order, without skipping one;
+//   - an alert reaches Lettermint again only after a restart, if it was never deleted, or after Lettermint
+//     answered it with an error in the same instance, before any later alert of its check;
 //   - a step that changes nothing writes nothing to the database;
 //   - a tick calls the dead man's switch once, unless, before the tick, an alert Lettermint rejected in this
 //     instance, or an alert the monitor holds without Lettermint answering it in this instance, had waited
 //     more than 5 minutes since its time, and nothing else calls it.
 //
-// At the end, once the database and Lettermint work, one tick delivers every saved alert, the database
-// agrees with the monitor, and a restart and another tick send nothing and write nothing.
+// At the end, once the database and Lettermint work, one tick delivers every saved alert, or a few, an hour
+// apart, if Lettermint has blocked idempotency keys, the database agrees with the monitor, and a restart and
+// another tick send nothing and write nothing.
 //
 // The in-memory database runs many cases quickly, and s4ql runs fewer, but checks that the commits on S3
 // follow the same rules.
@@ -806,6 +812,10 @@ type alertMachine struct {
 	instance        int
 	lettermintFails bool
 
+	// unsure is true once a step in this instance ran while Lettermint failed, until nothing is pending, since
+	// the monitor may then wait before moving on to a new idempotency key of an alert whose send failed.
+	unsure bool
+
 	// rejected is the time of the oldest alert Lettermint rejected in this instance, or zero, which counts
 	// as waiting.
 	rejected time.Time
@@ -926,6 +936,7 @@ func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()
 	before := m.backend.commits()
 	calls := len(m.deadMansSwitch.Requests())
 	fewKeys := m.fewKeys()
+	unsure := m.unsure
 	run()
 	if after := m.backend.commits(); !writes && after != before {
 		tc.Errorf("expected no commits for a step that changes nothing, but got %v", after-before)
@@ -935,8 +946,14 @@ func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()
 	m.checkDeadMansSwitch(tc, len(m.deadMansSwitch.Requests())-calls)
 	m.checkStatuses(tc)
 	m.checkSaved(tc, delivers)
-	if delivers && !m.lettermintFails && fewKeys {
+	if delivers && !m.lettermintFails && fewKeys && !unsure {
 		m.checkSent(tc)
+	}
+	if m.lettermintFails {
+		m.unsure = true
+	}
+	if !m.pending() {
+		m.unsure = false
 	}
 	// A delivery with saving working gets to every change.
 	if delivers && (m.spy.getMode() == dbHealthy || m.spy.getMode() == dbDeletesFail) {
@@ -944,14 +961,18 @@ func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()
 	}
 }
 
-// fewKeys is true if Lettermint has seen fewer than 3 idempotency keys of every alert that wasn't deleted.
-// The monitor tries up to 3 keys of an alert per delivery, and starts again from the first after a
-// restart, so then it gets to a key Lettermint hasn't seen in one delivery.
+// fewKeys is true if Lettermint has seen fewer than 3 idempotency keys of every alert that wasn't deleted
+// or answered in this instance. The monitor tries up to 3 keys of an alert per delivery, see
+// [service.Monitor], and starts again from the first after a restart, so then it gets to a key Lettermint
+// hasn't seen in one delivery.
 func (m *alertMachine) fewKeys() bool {
 	counts := map[model.ID]int{}
 	for _, key := range m.lettermint.Keys()[m.keys:] {
 		id, _, _ := alertOfKey(key)
 		if _, ok := m.spy.deletedInstance(id); ok {
+			continue
+		}
+		if last, ok := m.lastAnswered[id]; ok && last == m.instance {
 			continue
 		}
 		counts[id]++
@@ -1368,6 +1389,7 @@ func (m *alertMachine) restart(tc hegel.TestCase) {
 	m.spy.restart(m.backend.restart())
 	m.instance++
 	m.rejected = time.Time{}
+	m.unsure = false
 	m.forgetHeld()
 
 	now := m.clock.Now()
@@ -1514,6 +1536,12 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 		if last, ok := m.lastReached[id]; ok {
 			if last == m.instance {
 				tc.Event("an alert reached Lettermint twice in the same instance, after an error")
+				ids := savedPerCheck[a.CheckID]
+				for _, later := range ids[slices.Index(ids, id)+1:] {
+					if last, ok := m.lastReached[later]; ok && last == m.instance {
+						tc.Errorf("alert %v of check %v reached Lettermint again after its later alert %v in the same instance", id, a.CheckID, later)
+					}
+				}
 			} else {
 				tc.Event("an alert reached Lettermint again after a restart")
 				if deleted, ok := m.spy.deletedInstance(id); ok && deleted < m.instance {
@@ -1537,17 +1565,20 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 }
 
 // settle the machine: with the database and Lettermint working, a tick delivers every saved alert, or a
-// few, if Lettermint has blocked many of an alert's idempotency keys, the database agrees with the monitor,
-// and a restart and another tick send nothing and write nothing.
+// few, an hour apart, if Lettermint has blocked idempotency keys, the database agrees with the monitor, and
+// a restart and another tick send nothing and write nothing.
 func (m *alertMachine) settle(ht *hegel.T) {
 	m.spy.setMode(dbHealthy)
 	m.lettermint.Reset()
 	m.lettermintFails = false
-	for range 10 {
-		m.tickAfter(ht, time.Second)
+	m.tickAfter(ht, time.Second)
+
+	// The monitor waits at most an hour before it moves on to a new key, and tries up to 3 keys per delivery.
+	for range len(m.lettermint.Keys()[m.keys:])/3 + 1 {
 		if !m.pending() {
 			break
 		}
+		m.tickAfter(ht, time.Hour)
 	}
 
 	for _, a := range m.spy.getSaved() {

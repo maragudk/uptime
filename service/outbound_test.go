@@ -515,7 +515,7 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		id := getAlertID(t, e)
 		is.Equal(t, 1, len(e.Lettermint.Emails()))
 
-		// The restart forgets the new key, so it starts again from the alert's own key, which is still blocked
+		// After the restart, the alert's own key is still blocked, so it's sent under the next one at once
 		e.Lettermint.Reset()
 		e.Restart(t)
 		tick(t, e)
@@ -588,6 +588,30 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		is.Equal(t, 0, len(getAlerts(t, e)))
 	})
 
+	t.Run("gives an idempotency key a new minute when Lettermint is processing it again, after another answer", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailing(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		tick(t, e)
+		id := string(getAlertID(t, e))
+
+		e.Lettermint.SetFailing(false)
+		e.Lettermint.SetConflicting("concurrent_idempotent_requests", false)
+		tick(t, e)
+		e.Lettermint.SetFailing(true)
+		tick(t, e)
+		e.Lettermint.SetFailing(false)
+		tick(t, e)
+
+		is.Equal(t, 0, len(e.Lettermint.Emails()))
+		is.EqualSlice(t, []string{id}, e.Lettermint.Keys())
+	})
+
 	t.Run("gives each idempotency key a minute while Lettermint is still processing it", func(t *testing.T) {
 		t.Parallel()
 
@@ -620,6 +644,43 @@ func TestMonitor_Tick_alerts(t *testing.T) {
 		emails := e.Lettermint.Emails()
 		is.Equal(t, 1, len(emails))
 		is.Equal(t, id+"-3", emails[0].IdempotencyKey)
+	})
+
+	t.Run("waits a minute before a new idempotency key while Lettermint keeps failing after sending, and twice as long for each key after that", func(t *testing.T) {
+		t.Parallel()
+
+		e := servicetest.NewEnv(t)
+		e.Lettermint.SetFailingAfterSending(true)
+		target, _ := newTarget(t, status(http.StatusInternalServerError))
+		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
+		is.NotError(t, err)
+
+		start := e.Clock.Now()
+		tickAt := func(d time.Duration) {
+			t.Helper()
+			e.Clock.Advance(start.Add(d).Sub(e.Clock.Now()))
+			is.NotError(t, e.Monitor.Tick(t.Context()))
+		}
+
+		tickAt(0)
+		id := string(getAlertID(t, e))
+		tickAt(time.Minute - time.Nanosecond)
+		is.Equal(t, 1, len(e.Lettermint.Emails()))
+
+		tickAt(time.Minute)
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+
+		tickAt(3*time.Minute - time.Nanosecond)
+		is.Equal(t, 2, len(e.Lettermint.Emails()))
+
+		tickAt(3 * time.Minute)
+		tickAt(7*time.Minute - time.Nanosecond)
+		is.Equal(t, 3, len(e.Lettermint.Emails()))
+
+		tickAt(7 * time.Minute)
+		emails := e.Lettermint.Emails()
+		is.Equal(t, 4, len(emails))
+		is.EqualSlice(t, []string{id, id + "-1", id + "-2", id + "-3"}, e.Lettermint.Keys())
 	})
 
 	t.Run("sends the later alerts of a check in order, once an alert's idempotency key is blocked", func(t *testing.T) {

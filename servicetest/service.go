@@ -237,8 +237,8 @@ func (c *Counter) SetStatusCode(statusCode int) {
 	c.statusCode = statusCode
 }
 
-// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, and those it
-// rejects.
+// Lettermint is a fake of Lettermint's send endpoint, which keeps the emails it accepts, those it
+// rejects, and those it sends but answers with an error.
 //
 // Like Lettermint, it remembers every idempotency key it gets. It answers a send under a key it has
 // blocked with 409 Conflict, see [Lettermint.SetFailingAfterSending], and so it does for every key it
@@ -260,7 +260,7 @@ type Lettermint struct {
 	seen                map[string]bool
 }
 
-// Email answered by the fake [Lettermint], which accepted or rejected it.
+// Email answered by the fake [Lettermint], which accepted or rejected it, or sent it but failed.
 type Email struct {
 	From           string
 	To             []string
@@ -366,7 +366,7 @@ func (l *Lettermint) Emails() []Email {
 	return emails
 }
 
-// Answered emails so far, accepted or rejected, in the order they arrived.
+// Answered emails so far, accepted, rejected, or sent but failed, in the order they arrived.
 func (l *Lettermint) Answered() []Email {
 	l.mu.Lock()
 	defer l.mu.Unlock()
