@@ -17,7 +17,7 @@ This document holds only what Markus and maragubot have explicitly agreed to wri
 ## Alerts
 
 - **Each change between up and down sends one email through Lettermint.** A restart never resends an alert that was already sent. A duplicate email around a crash is acceptable, but a lost alert is not.
-- **uptime calls a dead man's switch URL once a minute.** An external monitor watches for those calls, so Markus hears when uptime itself stops. uptime refuses to start without the URL.
+- **uptime calls a dead man's switch URL once a minute.** An external monitor watches for those calls, so Markus hears when uptime itself stops. uptime refuses to start without the URL. It also stops calling it while it doesn't hold the database, or while an alert has waited more than 5 minutes to be sent. An alert Lettermint refuses counts as waiting until uptime restarts.
 
 ## Storage
 
