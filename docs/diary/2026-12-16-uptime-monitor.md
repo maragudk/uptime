@@ -729,3 +729,152 @@ The switch is the one signal that reaches Markus when emails don't. It now goes 
 - Decide how a 409 that lasts should be handled. Options: keep it (current); skip the alert while leaving it queued, accepting reordered emails; or resend it under a new key after some time, accepting a likely duplicate. Lettermint's 409 body might tell "still processing" apart from the other cases, but I didn't check.
 - No example test covers a sent-but-undeleted alert not counting as waiting. Only the machine catches that fault.
 - A restart that finds an alert which was sent but never deleted, older than 5 minutes, pauses the first tick, then sends it again and resumes. That's a one-minute gap in the heartbeat, which a heartbeat monitor's grace period should absorb.
+
+## Step 7: Don't let a stuck idempotency key block alerts
+
+**Author:** builder
+
+### Prompt Context
+
+**Verbatim prompt:** Do not rename the Rex session. Read your brief at /private/tmp/claude-502/s/161901125328/scratchpad/handoff-builder5/brief.md and follow it.
+
+**Interpretation:** Settle step 6's open question about 409, as the lead decided. When Lettermint answers 409 for an alert, send it again under a fresh idempotency key derived from the alert ID, accepting a possible duplicate, so no key ever holds up delivery. Choose the details: whether "still processing" gets a grace period first, whether the key number is persisted, and how to keep the order per check. Add focused tests, teach `TestMonitor_alerts` to generate 409s, plant a fault for each behaviour, and keep `make test` about as fast.
+
+**Inferred intent:** Alerts should flow even when Lettermint blocks a key for a day. The dead man's switch going silent should mean "something is really wrong", not "one key got stuck".
+
+### What I did
+
+Commits on `worktree-uptime-monitor`:
+
+- `952f636` is the implementation, the fake, the example tests, and the machine.
+- `87b3799` gives each key its own busy minute, with a test, and drops a branch no test could reach.
+- `e3f9fe3` has the fixes from the self-review (see "What warrants review").
+
+**Lettermint's 409.** The idempotency docs (https://lettermint.co/docs/platform/emails/idempotency.md) and the sending OpenAPI spec say a 409 body looks like `{"error":{"code":"IDEMPOTENCY_CONFLICT","details":{"reason":...,"outcome_unknown":...}}}`. The enum has two reasons. `concurrent_idempotent_requests` with `outcome_unknown: false` means the key is still being processed, and a retry with the same key will succeed shortly. The same reason with `outcome_unknown: true` means an earlier request failed after its email may have been accepted, and the key is blocked until it expires 24 hours after first use. `invalid_idempotent_request` means the key came with another body. Keys are 1 to 255 bytes. `lettermint-go` v1.1.1 can't parse that body: its `apiErrorResponse` has `Error string`, but `error` is an object. It keeps the raw body in `APIError.ResponseBody`, though, so `/service/lettermint.go` parses that itself.
+
+**Sender.** `alertSender.SendAlert` takes the idempotency key now: `SendAlert(ctx, a, idempotencyKey)`. `Lettermint.SendAlert` records the key on its span as `lettermint.idempotency_key`. A 409 goes through `idempotencyConflict`, which records `lettermint.conflict.reason` and `lettermint.conflict.outcome_unknown`. It returns `errKeyBusy` for "still processing" and `errKeyUnusable` for anything else, including a 409 without details or one whose body doesn't decode.
+
+**Monitor.** `sendLocked` calls the new `Monitor.sendAlert`, which keeps per-alert state on `unsentAlert`. Only the deliverer touches it, so it needs no lock:
+
+- `key` is the key number. `idempotencyKey(id, n)` is the ID for 0, and the ID with `-n` after that.
+- A busy key is kept until it has been busy for a minute, measured from the first busy answer since the last other answer. Then it moves on.
+- An unusable key moves on at once, unless a send under that key failed earlier in this instance, in which case the email may have gone out. Then it waits until that failure is a minute old, twice as long for each such key after that, up to an hour.
+- Up to 3 keys are tried per alert per delivery. After that, the delivery stops, as for any failed send, so the order per check holds: `sendLocked` still stops at the first alert that isn't sent.
+
+**Decisions on the brief's open points:**
+
+- **Grace for "still processing": yes, a minute.** With a 10 s client timeout and ticks a minute apart, an in-flight request is almost always done by the next tick. Then the same key gets Lettermint's cached answer and no duplicate. The minute is measured with the clock, not by counting attempts, because deliveries also run on inbound calls and missed deadlines, which can be seconds apart. A tick that comes a hair early makes it two ticks, which is the brief's "a tick or two".
+- **Persisting the key number: no.** A restart starts again from the alert's ID. With the real Lettermint, a key that already went out with the same body returns the cached 202, so walking the same deterministic sequence again is idempotent. Keys Lettermint blocked just get skipped again, up to 3 per delivery. That's why the suffix is deterministic and not random.
+- **Order per check:** unchanged. A key switch happens inside one alert's send, and nothing behind it is tried until it's sent.
+
+**Fake Lettermint** (`/servicetest/service.go`):
+
+- It remembers every idempotency key, in first-seen order (`Keys()`).
+- `SetConflicting(reason, outcomeUnknown)` answers 409 with Lettermint's body to every key it has seen before.
+- `SetFailingAfterSending(true)` keeps the email, marked `Email.Failed`, and answers 500. It also blocks the key, so every later send under it gets 409 `concurrent_idempotent_requests` with `outcome_unknown: true`, even after a `Reset()`. That mirrors case (c).
+- `Reset()` clears every mode but keeps the keys.
+- `Emails()` includes failed-but-sent emails, since they went out.
+
+**Tests:**
+
+- `/service/lettermint_test.go` covers the key on the request and the span attributes for each 409 reason.
+- `/service/lettermint_internal_test.go`, which is new, tables `idempotencyConflict` over each reason, a 409 without details, one that isn't JSON, a partly decodable body, and a 500.
+- In `/service/outbound_test.go`, `TestMonitor_Tick_alerts` gets these example tests:
+  - a new key at once for `invalid_idempotent_request`;
+  - a new key for an unknown outcome after a restart, where the duplicate is allowed;
+  - a busy key kept, and then sent under the same key once Lettermint is done;
+  - a busy key left after exactly a minute, but not a nanosecond before;
+  - a busy key that gets another answer in between gets a fresh minute;
+  - each blocked key gets its own minute;
+  - the backoff of 1, 2, and 4 minutes while Lettermint keeps failing after sending;
+  - the later alert of a check is sent in order after a blocked key;
+  - at most 3 keys per delivery while Lettermint answers 409 to everything (no churn).
+- In `TestMonitor_alerts` in `/service/monitor_test.go`:
+  - The Lettermint mode draws "fail after sending" and "conflict", with reason busy, outcome unknown, or invalid, next to the old modes.
+  - Emails map back to alerts through `alertOfKey`.
+  - A new `checkKeys` requires each alert's keys to reach Lettermint as ID, ID-1, ID-2, and so on, without skipping.
+  - An alert may reach Lettermint again in the same instance only if the earlier copies were all failed-but-sent, and only before any later alert of its check reached Lettermint in this instance.
+  - `checkSent` is required only while Lettermint has seen fewer than 3 keys of every unanswered alert, and while no send failed in this instance since the queue was last empty (`unsure`), because the backoff may then hold an alert legitimately.
+  - `settle` ticks once, then an hour at a time, as often as the seen keys need.
+
+At 1000 in-memory cases:
+
+- an alert reached Lettermint under a new key in about 15% of cases;
+- it went out twice in the same instance after an error in about 11%;
+- a failed-but-sent email happened in about 12%.
+
+`make test` takes about 4.9 s, about as before, and `make lint` is clean. `go test -race` with `PBT_FACTOR=10` passed on `./service` in 167 s, both before and after the review fixes.
+
+### Why
+
+Before this, a 409 was retried forever under the same key. In cases (b) and (c) the head alert, and every alert behind it, was stuck for up to a day, and a restart didn't help. The spec accepts a duplicate but not a lost alert. A day of silence is close enough to losing alerts that the lead decided for duplicates.
+
+### What worked
+
+Planted faults, each applied with a script and reverted with `git checkout`. Each was caught:
+
+- 409 never switching keys (the old behaviour): four example tests. The machine also caught it, with "alert … is saved and Lettermint takes alerts, but it didn't reach Lettermint", after 36 s of shrinking.
+- No grace for busy keys: `outbound_test.go:551: Expected "0", but got "1"`, and others.
+- The grace off by one (`<=`): `Expected "1", but got "0"`.
+- 4 keys per delivery instead of 3: `Expected "3", but got "4"`.
+- 1 key per delivery: four examples, and the machine.
+- Skipping a key number: the machine's "Lettermint saw idempotency key "…-2" of alert …, but expected key number 1 next", and examples.
+- `outcome_unknown` ignored: the internal table, examples, and the machine.
+- An unusable key dropping the alert as rejected (losing it): the machine's "didn't reach Lettermint", and examples.
+- `a.sent = true` removed: "reached Lettermint again after it was answered in the same instance".
+- `busySince` not reset on a switch: `Expected "6", but got "7"`.
+- `busySince` kept across another answer: `Expected "0", but got "1"`, from the test added for it.
+- No backoff: `Expected "1", but got "2"`.
+- A backoff that doesn't double: `Expected "2", but got "3"`.
+- `failedSince` not reset on a switch: the same.
+- A partly decoded body trusted: the internal table.
+- Skipping a failed alert to send the next one (reordering): the machine's "reached Lettermint again after its later alert … in the same instance", and an existing example.
+
+Model-side plants show that each new allowance in the machine is needed:
+
+- Forbidding every same-instance duplicate fails with "reached Lettermint twice in the same instance".
+- Dropping the `fewKeys` guard fails at `PBT_FACTOR=10` with "didn't reach Lettermint".
+- A settle of one tick fails with "was saved, but never reached Lettermint".
+
+### What didn't work
+
+- **An expectation I got wrong.** My first "each key gets its own minute" test expected 7 attempts after the third tick. By then the second key had had its minute too, so the monitor moved on to the third: `outbound_test.go:615: Expected "7", but got "8"`. The code was right, and I fixed the test.
+- **Plants that missed their target.** A plant treating an unparseable 409 as busy passed, because the fake's plain 409 body `{"message":"oh no"}` is valid JSON. Its details are just empty. I then simplified the branch away. The review brought it back for partly decoded bodies, which an internal test now covers.
+- **A revert that went too far.** Reverting a plant with `git checkout -q -- service/lettermint.go` also threw away an uncommitted edit of mine in that file. I redid it and committed before planting anything else.
+- **A false failure in my own new order check.** After the review fixes, every plant failed the machine with "reached Lettermint again after a later alert of its check", even plants that can't change behaviour against the fake. Hegel saves failing examples in `.hegel/` and replays them first, so the unplanted code failed too. The case: deletes fail, so Down and Up are both sent but stay queued. After a restart, Lettermint fails after sending Down, and settle then sends Down under a new key, then Up. My check compared against the first-reach order across instances, where Up came before Down's same-instance copy. It now counts only later alerts that reached Lettermint in the same instance.
+
+### What I learned
+
+- Lettermint's 409 details are only in the idempotency page and the OpenAPI spec, not on the send page. `outcome_unknown` is a separate flag from `reason`, and it's the flag that tells "busy" from "blocked for a day".
+- In a reference model, an allowance like "duplicates are fine after an error" needs a precise boundary. Otherwise it swallows real bugs, like reordering. Plants on the model side, not only on the code, show whether each allowance is both needed and tight.
+- Hegel's `.hegel/` replay makes a plant run poison the next ones. Delete it after planting, or read failures with that in mind.
+
+### What was tricky
+
+- **The duplicate rate.** "Accept a possible duplicate" is easy to say. But a Lettermint that keeps failing after sending, which the fake models with `SetFailingAfterSending`, turned every delivery into another copy. There can be several deliveries per tick, since `missDeadline` calls `tryDeliver` for each check. The backoff only applies when a send under the key failed in this instance. So the one-off cases still switch at once: a body changed across a restart, or a key blocked by an earlier instance.
+- **What the model can know.** The model can't see the monitor's per-alert timers or key position. I didn't mirror them. Instead, `checkSent` is required only where the outcome is certain (`fewKeys`, `!unsure`), and settle has to deliver everything in the end. Example tests pin down the exact timings.
+
+### What warrants review
+
+- **Self-review panel:** Claude (fable), OpenAI gpt-6.3-astra at xhigh (codex), and Gemini (agy, configured model). There were no substitutions. agy reported that `git log` failed in its sandbox, and reviewed from the diff. Codex said the sandbox refused a Rex session rename it attempted, so nothing changed. Fixed in `e3f9fe3`:
+  - A duplicate per delivery while Lettermint fails after sending (consensus, Claude and codex; codex called it serious). I checked codex's claim of several deliveries per tick against `/service/inbound.go`, where `missDeadline` calls `tryDeliver`. Fixed with the backoff.
+  - `busySince` kept across other answers, so a new in-flight request could be left at once (consensus, Claude and agy).
+  - The ignored JSON decoding error, where a partly decoded body could read as busy (consensus, codex and agy).
+  - Settle's fixed 10 ticks (consensus, all three).
+  - `[comments]`: the test comment on `fewKeys` relied on the private 3-key limit (codex and agy). The limit is now documented on `Monitor`.
+  - `[comments]`: `alertSender`'s and `Monitor`'s docs promised deduplication without the "as long as the key is remembered" limit (codex).
+  - Single-reviewer points I checked and fixed because they were cheap and true: a test comment about a restart forgetting a key that was never chosen (codex), stale docs on `TestMonitor_alerts` and the fake's `Answered`/`Email` (agy), a log line announcing a send that didn't happen on the third switch (Claude), and the machine not checking the order of same-instance duplicates (codex).
+- **Left as is:**
+  - Rotating on a 409 whose `error.code` isn't `IDEMPOTENCY_CONFLICT` (codex, single). Lettermint's send endpoint documents only that 409. Treating an unknown 409 as unusable keeps to the decision that no 409 blocks delivery.
+  - The README (Claude) is left for the lead to propose, see "Future work".
+- **Code to read:**
+  - `Monitor.sendAlert` and the new `Monitor` doc paragraph in `/service/monitor.go`;
+  - `idempotencyConflict` in `/service/lettermint.go`;
+  - `checkDeliveries`, `checkKeys`, `fewKeys`, `unsure`, and `settle` in `/service/monitor_test.go`.
+- **Behaviour change for Markus:** after a 409, an alert can arrive twice, and while Lettermint fails after sending, a few times over hours: at 0, 1, 3, 7, 15, 31, and 63 minutes, then hourly. That only lasts until the alert is accepted, and the dead man's switch pauses after 5 minutes of waiting anyway.
+
+### Future work
+
+- The README says "Each change between up and down sends one email". A sentence that an alert can arrive twice after Lettermint answers 409 or fails after sending might belong there, if the lead wants to propose it.
+- The machine doesn't model the busy grace or the backoff timing. Example tests cover them.
+- A restart forgets the backoff, so a restart loop during a Lettermint incident that fails after sending would send a copy per restart. The dead man's switch goes silent long before that matters.
