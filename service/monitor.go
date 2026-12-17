@@ -52,9 +52,11 @@ var errAlertRejected = errors.New("alert rejected")
 // twice, but once it's saved, never lose it. The database is written only for those changes and alerts,
 // and when check configuration changes.
 //
-// An alert that can never be sent is dropped, so it doesn't hold up the ones after it. The dead man's
-// switch isn't called from the next tick on, until a later alert is sent, so whoever watches the dead
-// man's switch notices. That's in memory only, so a new monitor calls the dead man's switch again.
+// A tick doesn't call the dead man's switch while an alert has waited more than 5 minutes to be sent,
+// counted from the time of the change it's about, whatever holds it up, so whoever watches the dead man's switch notices that
+// alerts don't go out. An alert that can never be sent is dropped, so it doesn't hold up the ones after
+// it, but the dead man's switch isn't called from the next tick on, for as long as the monitor lives.
+// That's in memory only, so a new monitor calls the dead man's switch again.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -62,11 +64,12 @@ type Monitor struct {
 	deadMansSwitchURL string
 	log               *slog.Logger
 	ready             atomic.Bool
-	rejected          atomic.Bool // since an alert was dropped, as it can never be sent, until one is sent
+	rejected          atomic.Bool // since an alert was dropped, as it can never be sent
 	sender            alertSender
 	tracer            trace.Tracer
 
-	// mu guards checks, unsaved, and unsent. It's never held while saving changes or sending alerts.
+	// mu guards checks, unsaved, unsent, and whether an unsent alert was sent. It's never held while saving
+	// changes or sending alerts.
 	mu      sync.Mutex
 	checks  map[model.ID]*checkState
 	unsaved []*transition
@@ -100,7 +103,8 @@ type unsentAlert struct {
 	model.Alert
 	parent trace.SpanContext // parent of the span of the first attempt to send it
 
-	// sent is true once the alert has been sent, but deleting it from the database failed.
+	// sent is true once the alert has been sent, or dropped as it can never be sent, but deleting it from
+	// the database failed. Only the deliverer changes it.
 	sent bool
 }
 
@@ -233,10 +237,10 @@ func (m *Monitor) Ready() bool {
 	return m.ready.Load()
 }
 
-// Tick runs everything that runs once a minute: it calls the dead man's switch, unless an alert was
-// rejected after the last alert that was sent, and meanwhile saves the changes and sends the alerts that
-// are left from before, and then checks the inbound checks' deadlines and runs every outbound check. It
-// returns when all of that is done. Ticks must not overlap.
+// Tick runs everything that runs once a minute: it calls the dead man's switch, unless an alert waits or
+// was rejected, see [Monitor], and meanwhile saves the changes and sends the alerts that are left from
+// before, and then checks the inbound checks' deadlines and runs every outbound check. It returns when all
+// of that is done. Ticks must not overlap.
 //
 // If the database doesn't serve, the tick does nothing else, the monitor isn't ready anymore, and the
 // error is returned, since nothing can be saved, and another instance may have taken over.
@@ -252,11 +256,11 @@ func (m *Monitor) Tick(ctx context.Context) error {
 
 	var wg sync.WaitGroup
 
-	// Whether to call it is decided first, so a rejection in this tick counts from the next one, and the
-	// call doesn't wait for anything else.
-	paused := m.rejected.Load()
+	// Whether to call it is decided first, so what's sent or rejected in this tick counts from the next one,
+	// and the call doesn't wait for anything else.
+	pauseReason := m.deadMansSwitchPauseReason()
 	wg.Go(func() {
-		m.callDeadMansSwitch(ctx, paused)
+		m.callDeadMansSwitch(ctx, pauseReason)
 	})
 
 	m.deliverLeftovers(ctx)
@@ -273,6 +277,29 @@ func (m *Monitor) Tick(ctx context.Context) error {
 
 	wg.Wait()
 	return nil
+}
+
+// deadMansSwitchPauseReason says why the dead man's switch isn't called now, or is empty if it is: an alert
+// was rejected since the monitor was created, or a change or alert has waited more than 5 minutes to be
+// saved and sent.
+func (m *Monitor) deadMansSwitchPauseReason() string {
+	if m.rejected.Load() {
+		return "alert rejected"
+	}
+
+	now := m.clock.Now()
+	waitedTooLong := func(a model.Alert) bool {
+		return now.Sub(a.Time) > 5*time.Minute
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if slices.ContainsFunc(m.unsaved, func(t *transition) bool { return waitedTooLong(t.alert) }) ||
+		slices.ContainsFunc(m.unsent, func(a *unsentAlert) bool { return !a.sent && waitedTooLong(a.Alert) }) {
+		return "alert waited more than 5 minutes"
+	}
+	return ""
 }
 
 // getChecksOfKind from memory.
@@ -455,13 +482,13 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 					m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
 					return false
 				}
-				m.log.Error("Alert rejected, dropping it and not calling the dead man's switch until an alert is sent",
+				m.log.Error("Alert rejected, dropping it and not calling the dead man's switch until a restart",
 					"alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
 				m.rejected.Store(true)
-			} else {
-				m.rejected.Store(false)
 			}
+			m.mu.Lock()
 			a.sent = true
+			m.mu.Unlock()
 		}
 
 		if err := m.db.DeleteAlert(ctx, a.ID); err != nil {

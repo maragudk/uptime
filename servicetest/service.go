@@ -244,7 +244,7 @@ type Lettermint struct {
 	mu           sync.Mutex
 	answered     []Email
 	attempts     int
-	failing      bool
+	failingWith  int
 	rejecting    string
 	rejectingAll bool
 }
@@ -272,13 +272,18 @@ func NewLettermint(t testing.TB) *Lettermint {
 
 		l.attempts++
 
-		if r.Method != http.MethodPost || r.URL.Path != "/send" || r.Header.Get("x-lettermint-token") != "lm_test" {
+		if r.Method != http.MethodPost || r.URL.Path != "/send" {
 			http.Error(w, `{"message":"unexpected request"}`, http.StatusBadRequest)
 			return
 		}
 
-		if l.failing {
-			http.Error(w, `{"message":"oh no"}`, http.StatusInternalServerError)
+		if r.Header.Get("x-lettermint-token") != "lm_test" {
+			http.Error(w, `{"message":"Unauthenticated."}`, http.StatusUnauthorized)
+			return
+		}
+
+		if l.failingWith != 0 {
+			http.Error(w, `{"message":"oh no"}`, l.failingWith)
 			return
 		}
 
@@ -350,9 +355,19 @@ func (l *Lettermint) SetRejectingAll(rejecting bool) {
 	l.rejectingAll = rejecting
 }
 
-// SetFailing so the fake answers every send with an error, or stops doing so.
+// SetFailing so the fake answers every send with 500 Internal Server Error, or stops doing so.
 func (l *Lettermint) SetFailing(failing bool) {
+	if failing {
+		l.SetFailingWith(http.StatusInternalServerError)
+		return
+	}
+	l.SetFailingWith(0)
+}
+
+// SetFailingWith so the fake answers every send with the given status code, without keeping the email.
+// Zero stops it.
+func (l *Lettermint) SetFailingWith(statusCode int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.failing = failing
+	l.failingWith = statusCode
 }

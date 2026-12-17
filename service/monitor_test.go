@@ -315,9 +315,10 @@ func TestMonitor_Tick(t *testing.T) {
 
 // TestMonitor_alerts checks the alert guarantees of the spec against a reference model, for any sequence
 // of events over a few checks: outbound targets that are up, down, or fail some attempts before
-// answering, inbound calls, time moving past or short of deadlines, Lettermint taking, failing, or
-// rejecting one check's alerts or every alert, the database failing to save or delete, or saving without saying so, configuration
-// changes, and restarts on the same database. After every step:
+// answering, inbound calls, time moving past or short of deadlines, Lettermint taking alerts, failing with
+// any status code that isn't about the alert, or rejecting one check's alerts or every alert, the database
+// failing to save or delete, or saving without saying so, configuration changes, and restarts on the same
+// database. After every step:
 //
 //   - every check's status is what the model says, and a restart brings back the status in the database;
 //   - every saved change is one the model made, and saved changes alternate between down and up;
@@ -329,8 +330,9 @@ func TestMonitor_Tick(t *testing.T) {
 //     deleting work or not;
 //   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
 //   - a step that changes nothing writes nothing to the database;
-//   - a tick calls the dead man's switch once, unless Lettermint rejected the alert it last answered in this
-//     instance before the tick, and nothing else calls it.
+//   - a tick calls the dead man's switch once, unless, before the tick, Lettermint rejected an alert in this
+//     instance, or an alert the monitor holds had waited more than 5 minutes since its time without
+//     Lettermint answering it in this instance, and nothing else calls it.
 //
 // At the end, once the database and Lettermint work, one tick delivers every saved alert, the database
 // agrees with the monitor, and a restart and another tick send nothing and write nothing.
@@ -764,6 +766,10 @@ type modelTransition struct {
 
 	// lost is true for a change the monitor couldn't save before a restart or its check's removal.
 	lost bool
+
+	// held is true for a change lost to its check's removal, which the monitor may still hold, until it
+	// tries to save it again and finds the check gone.
+	held bool
 }
 
 // alertEnv is what the cases of an alert machine share: servers for the targets, Lettermint, and the dead
@@ -799,10 +805,16 @@ type alertMachine struct {
 	instance        int
 	lettermintFails bool
 
-	// paused is true if Lettermint rejected the last alert it answered in this instance, so the monitor
-	// doesn't call the dead man's switch.
-	paused  bool
-	ticking bool // during a step that ticks
+	// rejected is true if Lettermint rejected an alert in this instance, so the monitor doesn't call the
+	// dead man's switch.
+	rejected bool
+
+	// ticking is true during a step that ticks, and pause and maybePause say whether the tick should call
+	// the dead man's switch, see [alertMachine.pauseReason].
+	ticking    bool
+	pause      string
+	maybePause bool
+	waits      bool // at the start of a tick, an alert the monitor holds waits
 
 	answered     int                     // emails answered by Lettermint processed so far, in this case or before
 	lastAnswered map[model.ID]int        // instance in which an alert last reached Lettermint
@@ -910,33 +922,126 @@ func (m *alertMachine) isSaved(c *modelCheck, tr *modelTransition) bool {
 func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()) {
 	before := m.backend.commits()
 	calls := len(m.deadMansSwitch.Requests())
-	paused := m.paused
 	run()
 	if after := m.backend.commits(); !writes && after != before {
 		tc.Errorf("expected no commits for a step that changes nothing, but got %v", after-before)
 	}
 	m.checkDeliveries(tc)
-	m.checkDeadMansSwitch(tc, len(m.deadMansSwitch.Requests())-calls, paused)
+	m.checkDeadMansSwitch(tc, len(m.deadMansSwitch.Requests())-calls)
 	m.checkStatuses(tc)
 	m.checkSaved(tc, delivers)
 	if delivers && !m.lettermintFails {
 		m.checkSent(tc)
 	}
+	// A delivery with saving working tries to save every change, so the monitor finds the removed checks of
+	// the changes it still holds.
+	if delivers && (m.spy.getMode() == dbHealthy || m.spy.getMode() == dbDeletesFail) {
+		m.forgetHeld()
+	}
 }
 
-// checkDeadMansSwitch calls of a step: one for a tick, unless Lettermint rejected the last alert it
-// answered before the step, and none otherwise. A tick decides whether to call it before it delivers
-// anything, so the alerts answered in the tick count from the next one.
-func (m *alertMachine) checkDeadMansSwitch(tc hegel.TestCase, calls int, paused bool) {
-	expected := 0
-	if m.ticking && !paused {
-		expected = 1
+// forgetHeld changes of removed checks: the monitor doesn't hold them anymore.
+func (m *alertMachine) forgetHeld() {
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			tr.held = false
+		}
 	}
-	if m.ticking && paused {
-		tc.Event("a tick didn't call the dead man's switch, since an alert was rejected")
+}
+
+// startTick in the model, at the clock's time, before the model makes the tick's changes: decide whether
+// the tick calls the dead man's switch, as the monitor does before it does anything else.
+func (m *alertMachine) startTick() {
+	m.ticking = true
+	m.pause, m.maybePause = m.pauseReason()
+	m.waits = len(m.waiting()) > 0
+}
+
+func (m *alertMachine) endTick() {
+	m.ticking, m.pause, m.maybePause, m.waits = false, "", false, false
+}
+
+// pauseReason says why the monitor shouldn't call the dead man's switch now, or is empty if it should:
+// Lettermint rejected an alert in this instance, or an alert the monitor holds has waited more than 5
+// minutes since its time, see [alertMachine.waiting]. maybe is true if only a change the monitor may or
+// may not still hold has waited that long.
+func (m *alertMachine) pauseReason() (reason string, maybe bool) {
+	if m.rejected {
+		return "alert rejected", false
 	}
-	if calls != expected {
-		tc.Errorf("expected %v calls of the dead man's switch, but got %v (ticking: %v, alert rejected: %v)", expected, calls, m.ticking, paused)
+
+	now := m.clock.Now()
+	waitedTooLong := func(t time.Time) bool {
+		return now.Sub(t) > 5*time.Minute
+	}
+
+	for _, t := range m.waiting() {
+		if waitedTooLong(t) {
+			return "alert waited more than 5 minutes", false
+		}
+	}
+
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			if tr.held && waitedTooLong(tr.since) {
+				maybe = true
+			}
+		}
+	}
+	return "", maybe
+}
+
+// waiting alerts the monitor certainly holds, as their times: changes that aren't saved and aren't lost,
+// and saved alerts that weren't deleted, which Lettermint hasn't answered in this instance.
+func (m *alertMachine) waiting() []time.Time {
+	var times []time.Time
+	for _, c := range m.checks {
+		for _, tr := range c.transitions {
+			if !tr.lost && !m.isSaved(c, tr) {
+				times = append(times, tr.since)
+			}
+		}
+	}
+	for _, a := range m.spy.getSaved() {
+		if _, ok := m.spy.deletedInstance(a.ID); ok {
+			continue
+		}
+		if last, ok := m.lastAnswered[a.ID]; ok && last == m.instance {
+			continue
+		}
+		times = append(times, a.Time)
+	}
+	return times
+}
+
+// checkDeadMansSwitch calls of a step: one for a tick, unless the model decided at its start that the
+// monitor shouldn't call it, and none otherwise. If the model can't tell, either is fine.
+func (m *alertMachine) checkDeadMansSwitch(tc hegel.TestCase, calls int) {
+	if !m.ticking {
+		if calls != 0 {
+			tc.Errorf("expected no calls of the dead man's switch without a tick, but got %v", calls)
+		}
+		return
+	}
+
+	switch {
+	case m.pause != "":
+		tc.Event("a tick didn't call the dead man's switch, since " + m.pause)
+		if calls != 0 {
+			tc.Errorf("expected no calls of the dead man's switch, since %v, but got %v", m.pause, calls)
+		}
+	case m.maybePause:
+		tc.Event("a tick may or may not call the dead man's switch")
+		if calls > 1 {
+			tc.Errorf("expected at most 1 call of the dead man's switch, but got %v", calls)
+		}
+	default:
+		if m.waits {
+			tc.Event("a tick called the dead man's switch while an alert waited at most 5 minutes")
+		}
+		if calls != 1 {
+			tc.Errorf("expected 1 call of the dead man's switch, since no alert was rejected or waited more than 5 minutes, but got %v", calls)
+		}
 	}
 }
 
@@ -1045,8 +1150,8 @@ func (m *alertMachine) RuleRemoveCheck(tc hegel.TestCase) {
 		}
 		c.removed = true
 		for _, tr := range c.transitions {
-			if !m.isSaved(c, tr) {
-				tr.lost = true
+			if !tr.lost && !m.isSaved(c, tr) {
+				tr.lost, tr.held = true, true
 			}
 		}
 	})
@@ -1070,9 +1175,23 @@ func (m *alertMachine) RuleTickAtDeadline(tc hegel.TestCase) {
 	m.tick(tc)
 }
 
+// RuleTickAtAlertAge ticks when the oldest alert the monitor holds has waited exactly 5 minutes, or a
+// nanosecond less or more.
+func (m *alertMachine) RuleTickAtAlertAge(tc hegel.TestCase) {
+	waiting := m.waiting()
+	tc.Assume(len(waiting) > 0)
+	at := slices.MinFunc(waiting, time.Time.Compare).Add(5 * time.Minute)
+	at = at.Add(hegel.Draw(tc, hegel.SampledFrom([]time.Duration{-time.Nanosecond, 0, time.Nanosecond})))
+	tc.Assume(at.After(m.clock.Now()))
+	m.clock.Advance(at.Sub(m.clock.Now()))
+	m.tick(tc)
+}
+
 func (m *alertMachine) tick(tc hegel.TestCase) {
 	now := m.clock.Now()
 	pending := m.pending()
+	m.startTick()
+	defer m.endTick()
 
 	var changed bool
 	for _, c := range m.live("") {
@@ -1094,8 +1213,6 @@ func (m *alertMachine) tick(tc hegel.TestCase) {
 		}
 	}
 
-	m.ticking = true
-	defer func() { m.ticking = false }()
 	m.step(tc, pending || changed, true, func() {
 		if err := m.monitor.Tick(context.Background()); err != nil {
 			tc.Errorf("error ticking: %v", err)
@@ -1152,8 +1269,9 @@ func (m *alertMachine) RuleSetLettermintMode(tc hegel.TestCase) {
 		m.lettermint.SetRejecting("")
 		m.lettermint.SetRejectingAll(false)
 	case "fail":
+		// A wrong key, a missing feature, an idempotency conflict, a rate limit, or Lettermint's own trouble.
 		m.lettermintFails = true
-		m.lettermint.SetFailing(true)
+		m.lettermint.SetFailingWith(hegel.Draw(tc, hegel.SampledFrom([]int{401, 403, 409, 429, 500, 503})))
 	case "reject":
 		c := m.pick(tc, "")
 		prefix := hegel.Draw(tc, hegel.SampledFrom([]string{"Down: ", "Up: "}))
@@ -1179,7 +1297,8 @@ func (m *alertMachine) RuleRestart(tc hegel.TestCase) {
 func (m *alertMachine) restart(tc hegel.TestCase) {
 	m.spy.restart(m.backend.restart())
 	m.instance++
-	m.paused = false
+	m.rejected = false
+	m.forgetHeld()
 
 	now := m.clock.Now()
 	saved := m.spy.getSaved()
@@ -1305,10 +1424,10 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 		if e.Rejected {
 			tc.Event("an alert was rejected")
 		}
-		if m.paused && !e.Rejected {
+		if m.rejected && !e.Rejected {
 			tc.Event("an alert was sent after an alert was rejected")
 		}
-		m.paused = e.Rejected
+		m.rejected = m.rejected || e.Rejected
 		if last, ok := m.lastAnswered[id]; ok {
 			tc.Event("an alert reached Lettermint again after a restart")
 			if last == m.instance {
@@ -1366,14 +1485,14 @@ func (m *alertMachine) settle(ht *hegel.T) {
 
 	answered := len(m.lettermint.Answered())
 	m.RuleRestart(ht)
-	m.ticking = true
+	m.clock.Advance(time.Second)
+	m.startTick()
 	m.step(ht, false, true, func() {
-		m.clock.Advance(time.Second)
 		if err := m.monitor.Tick(context.Background()); err != nil {
 			ht.Fatal(err)
 		}
 	})
-	m.ticking = false
+	m.endTick()
 	if got := len(m.lettermint.Answered()); got != answered {
 		ht.Fatalf("expected no emails after a restart and a tick, but got %v", got-answered)
 	}

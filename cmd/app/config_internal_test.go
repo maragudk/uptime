@@ -111,6 +111,30 @@ func TestLoadConfig(t *testing.T) {
 		is.True(t, err != nil, "expected an error")
 		is.True(t, strings.Contains(err.Error(), "DEAD_MANS_SWITCH_URL"), err.Error())
 	})
+
+	for _, name := range []string{"SENDER_EMAIL_ADDRESS", "RECIPIENT_EMAIL_ADDRESS"} {
+		for _, value := range []string{"uptime", "uptime@", "@example.com", "uptime@example.com, me@example.com", "<uptime@example.com"} {
+			t.Run("fails when "+name+" is "+value+", which isn't an email address", func(t *testing.T) {
+				setEnv(t, "")
+				t.Setenv(name, value)
+
+				_, err := loadConfig()
+				is.True(t, err != nil, "expected an error")
+				is.Equal(t, name+` must be an email address, got "`+value+`"`, err.Error())
+			})
+		}
+	}
+
+	t.Run("accepts email addresses with a display name", func(t *testing.T) {
+		setEnv(t, "")
+		t.Setenv("SENDER_EMAIL_ADDRESS", "Uptime <uptime@example.com>")
+		t.Setenv("RECIPIENT_EMAIL_ADDRESS", "Markus <me@example.com>")
+
+		c, err := loadConfig()
+		is.NotError(t, err)
+		is.Equal(t, "Uptime <uptime@example.com>", c.senderEmailAddress)
+		is.Equal(t, "Markus <me@example.com>", c.recipientEmailAddress)
+	})
 }
 
 // TestStart doesn't run in parallel, since it sets environment variables.
@@ -121,5 +145,14 @@ func TestStart(t *testing.T) {
 		err := start(t.Context(), nil, nil)
 		is.True(t, err != nil, "expected an error")
 		is.Equal(t, "missing required environment variables: DEAD_MANS_SWITCH_URL", err.Error())
+	})
+
+	t.Run("fails before starting anything when an email address isn't one", func(t *testing.T) {
+		setEnv(t, "")
+		t.Setenv("RECIPIENT_EMAIL_ADDRESS", "me")
+
+		err := start(t.Context(), nil, nil)
+		is.True(t, err != nil, "expected an error")
+		is.Equal(t, `RECIPIENT_EMAIL_ADDRESS must be an email address, got "me"`, err.Error())
 	})
 }
