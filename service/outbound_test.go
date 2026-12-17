@@ -829,7 +829,7 @@ func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
 		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
 	})
 
-	t.Run("stops calling the dead man's switch after an alert is rejected, until a restart, even if later alerts are sent", func(t *testing.T) {
+	t.Run("counts a rejected alert as waiting until a restart, even if later alerts are sent", func(t *testing.T) {
 		t.Parallel()
 
 		e := servicetest.NewEnv(t)
@@ -844,27 +844,29 @@ func TestMonitor_Tick_deadMansSwitch(t *testing.T) {
 		_, err := e.Monitor.AddOutboundCheck(t.Context(), target.URL)
 		is.NotError(t, err)
 
-		// The down alert is rejected, and dropped, so the dead man's switch isn't called from the next tick on
+		// The down alert is rejected and dropped in the first tick, and a later up alert is sent
 		e.Lettermint.SetRejecting("Down: " + target.URL)
 		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
-		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
-
-		// A later alert is sent, which doesn't resume it
 		healthy.Store(true)
 		tick(t, e)
-		tick(t, e)
-		tick(t, e)
-		is.Equal(t, 1, len(e.DeadMansSwitch.Requests()))
 		emails := e.Lettermint.Emails()
 		is.Equal(t, 1, len(emails))
 		is.Equal(t, "Up: "+target.URL, emails[0].Subject)
 
-		// A restart does
+		// The rejected alert has waited 5 minutes at the sixth tick, and more than that from the seventh
+		for range 4 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+		for range 3 {
+			tick(t, e)
+		}
+		is.Equal(t, 6, len(e.DeadMansSwitch.Requests()))
+
+		// A restart forgets it
 		e.Restart(t)
 		tick(t, e)
-		is.Equal(t, 2, len(e.DeadMansSwitch.Requests()))
+		is.Equal(t, 7, len(e.DeadMansSwitch.Requests()))
 	})
 
 }
@@ -937,6 +939,7 @@ func TestMonitor_Tick_deadMansSwitchSpans(t *testing.T) {
 		e.Lettermint.SetRejecting("Down: " + target.URL)
 
 		tick(t, e)
+		e.Clock.Advance(5 * time.Minute)
 		tick(t, e)
 		e.Restart(t)
 		tick(t, e)

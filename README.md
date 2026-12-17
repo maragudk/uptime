@@ -13,7 +13,7 @@ Made with ✨sparkles✨ by [maragu](https://www.maragu.dev/): independent softw
 
 An outbound check calls its URL once a minute. A failed call is retried, up to 3 attempts in all, and the check goes down only when all 3 fail. An inbound check expects POSTs to `/inbound/{id}`, and goes down when none arrives within its interval plus 10% slack. Each change between up and down sends one email.
 
-uptime also calls a dead man's switch URL once a minute, such as a BetterStack heartbeat, so you hear when uptime itself stops. After Lettermint rejects an alert, uptime stops calling the dead man's switch until Lettermint accepts a later alert or uptime restarts, so you hear when alerts don't go out either.
+uptime also calls a dead man's switch URL once a minute, such as a BetterStack heartbeat, so you hear when uptime itself stops. It stops calling the URL while any alert has waited more than 5 minutes to be sent, whatever holds the alert up, so you hear when alerts don't go out either. The wait counts from the time of the change the alert is about, also for alerts uptime finds in the database when it starts. When Lettermint refuses an alert for good, answering 400 or 422, uptime drops that alert so later alerts still go out, but counts it as waiting until uptime restarts.
 
 One instance runs at a time. There is no web UI and no auth: uptime is meant to run only behind Tailscale.
 
@@ -74,7 +74,7 @@ S3_PREFIX=dev
 go run ./cmd/app
 ```
 
-With the fake Lettermint key from `.env.example`, alerts fail to send, and are kept and retried every minute. When a call to the dead man's switch fails, uptime only logs an error, each minute.
+With the fake Lettermint key from `.env.example`, alerts fail to send, and are kept and retried every minute. When a call to the dead man's switch fails, uptime only logs an error, each minute. Once an alert has failed to send for more than 5 minutes, uptime stops calling the dead man's switch, and logs an error about that each minute instead.
 
 ## Managing checks over MCP
 

@@ -330,9 +330,9 @@ func TestMonitor_Tick(t *testing.T) {
 //     deleting work or not;
 //   - an alert reaches Lettermint again only after a restart, and only if it was never deleted;
 //   - a step that changes nothing writes nothing to the database;
-//   - a tick calls the dead man's switch once, unless, before the tick, Lettermint rejected an alert in this
-//     instance, or an alert the monitor holds had waited more than 5 minutes since its time without
-//     Lettermint answering it in this instance, and nothing else calls it.
+//   - a tick calls the dead man's switch once, unless, before the tick, an alert Lettermint rejected in this
+//     instance, or an alert the monitor holds without Lettermint answering it in this instance, had waited
+//     more than 5 minutes since its time, and nothing else calls it.
 //
 // At the end, once the database and Lettermint work, one tick delivers every saved alert, the database
 // agrees with the monitor, and a restart and another tick send nothing and write nothing.
@@ -767,8 +767,8 @@ type modelTransition struct {
 	// lost is true for a change the monitor couldn't save before a restart or its check's removal.
 	lost bool
 
-	// held is true for a change lost to its check's removal, which the monitor may still hold, until it
-	// tries to save it again and finds the check gone.
+	// held is true for a change lost to its check's removal, which still waits until saving gets to it, see
+	// [service.Monitor.RemoveCheck].
 	held bool
 }
 
@@ -805,9 +805,9 @@ type alertMachine struct {
 	instance        int
 	lettermintFails bool
 
-	// rejected is true if Lettermint rejected an alert in this instance, so the monitor doesn't call the
-	// dead man's switch.
-	rejected bool
+	// rejected is the time of the oldest alert Lettermint rejected in this instance, or zero, which counts
+	// as waiting.
+	rejected time.Time
 
 	// ticking is true during a step that ticks, and pause and maybePause say whether the tick should call
 	// the dead man's switch, see [alertMachine.pauseReason].
@@ -933,14 +933,13 @@ func (m *alertMachine) step(tc hegel.TestCase, writes, delivers bool, run func()
 	if delivers && !m.lettermintFails {
 		m.checkSent(tc)
 	}
-	// A delivery with saving working tries to save every change, so the monitor finds the removed checks of
-	// the changes it still holds.
+	// A delivery with saving working gets to every change.
 	if delivers && (m.spy.getMode() == dbHealthy || m.spy.getMode() == dbDeletesFail) {
 		m.forgetHeld()
 	}
 }
 
-// forgetHeld changes of removed checks: the monitor doesn't hold them anymore.
+// forgetHeld changes of removed checks, which don't wait anymore.
 func (m *alertMachine) forgetHeld() {
 	for _, c := range m.checks {
 		for _, tr := range c.transitions {
@@ -961,18 +960,18 @@ func (m *alertMachine) endTick() {
 	m.ticking, m.pause, m.maybePause, m.waits = false, "", false, false
 }
 
-// pauseReason says why the monitor shouldn't call the dead man's switch now, or is empty if it should:
-// Lettermint rejected an alert in this instance, or an alert the monitor holds has waited more than 5
-// minutes since its time, see [alertMachine.waiting]. maybe is true if only a change the monitor may or
-// may not still hold has waited that long.
+// pauseReason says why the monitor shouldn't call the dead man's switch now, or is empty if it should: an
+// alert Lettermint rejected in this instance, or an alert the monitor holds, see [alertMachine.waiting],
+// has waited more than 5 minutes since its time. maybe is true if only a change that may or may not still
+// wait has waited that long.
 func (m *alertMachine) pauseReason() (reason string, maybe bool) {
-	if m.rejected {
-		return "alert rejected", false
-	}
-
 	now := m.clock.Now()
 	waitedTooLong := func(t time.Time) bool {
 		return now.Sub(t) > 5*time.Minute
+	}
+
+	if !m.rejected.IsZero() && waitedTooLong(m.rejected) {
+		return "alert rejected", false
 	}
 
 	for _, t := range m.waiting() {
@@ -1175,10 +1174,13 @@ func (m *alertMachine) RuleTickAtDeadline(tc hegel.TestCase) {
 	m.tick(tc)
 }
 
-// RuleTickAtAlertAge ticks when the oldest alert the monitor holds has waited exactly 5 minutes, or a
-// nanosecond less or more.
+// RuleTickAtAlertAge ticks when the oldest alert the monitor holds, or the oldest rejected alert, has
+// waited exactly 5 minutes, or a nanosecond less or more.
 func (m *alertMachine) RuleTickAtAlertAge(tc hegel.TestCase) {
 	waiting := m.waiting()
+	if !m.rejected.IsZero() {
+		waiting = append(waiting, m.rejected)
+	}
 	tc.Assume(len(waiting) > 0)
 	at := slices.MinFunc(waiting, time.Time.Compare).Add(5 * time.Minute)
 	at = at.Add(hegel.Draw(tc, hegel.SampledFrom([]time.Duration{-time.Nanosecond, 0, time.Nanosecond})))
@@ -1297,7 +1299,7 @@ func (m *alertMachine) RuleRestart(tc hegel.TestCase) {
 func (m *alertMachine) restart(tc hegel.TestCase) {
 	m.spy.restart(m.backend.restart())
 	m.instance++
-	m.rejected = false
+	m.rejected = time.Time{}
 	m.forgetHeld()
 
 	now := m.clock.Now()
@@ -1424,10 +1426,12 @@ func (m *alertMachine) checkDeliveries(tc hegel.TestCase) {
 		if e.Rejected {
 			tc.Event("an alert was rejected")
 		}
-		if m.rejected && !e.Rejected {
+		if !m.rejected.IsZero() && !e.Rejected {
 			tc.Event("an alert was sent after an alert was rejected")
 		}
-		m.rejected = m.rejected || e.Rejected
+		if e.Rejected && (m.rejected.IsZero() || a.Time.Before(m.rejected)) {
+			m.rejected = a.Time
+		}
 		if last, ok := m.lastAnswered[id]; ok {
 			tc.Event("an alert reached Lettermint again after a restart")
 			if last == m.instance {

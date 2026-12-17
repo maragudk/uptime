@@ -61,8 +61,8 @@ func TestLettermint_SendAlert(t *testing.T) {
 	})
 
 	// Lettermint answers a missing or wrong key with 401, a feature the account doesn't have with 403, an
-	// idempotency key it's still processing, or can't tell whether it sent, with 409, and too many sends
-	// with 429. None of them is about the alert itself, so it may be sent later.
+	// idempotency key it's still processing, or can't tell whether it sent, with 409, too many sends with
+	// 429, and its own trouble with 5xx. None of them is about the alert itself, so it may be sent later.
 	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusConflict, http.StatusTooManyRequests, http.StatusBadGateway} {
 		t.Run("records an alert Lettermint answers with "+fmt.Sprint(statusCode)+" as failed, but not rejected", func(t *testing.T) {
 			sr := oteltest.NewSpanRecorder(t)

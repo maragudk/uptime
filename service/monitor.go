@@ -53,10 +53,10 @@ var errAlertRejected = errors.New("alert rejected")
 // and when check configuration changes.
 //
 // A tick doesn't call the dead man's switch while an alert has waited more than 5 minutes to be sent,
-// counted from the time of the change it's about, whatever holds it up, so whoever watches the dead man's switch notices that
-// alerts don't go out. An alert that can never be sent is dropped, so it doesn't hold up the ones after
-// it, but the dead man's switch isn't called from the next tick on, for as long as the monitor lives.
-// That's in memory only, so a new monitor calls the dead man's switch again.
+// counted from the time of the change it's about, whatever holds it up, so whoever watches the dead man's
+// switch notices that alerts don't go out. An alert that can never be sent is dropped, so it doesn't hold
+// up the ones after it, but it counts as waiting for as long as the monitor lives. That's in memory only,
+// so a new monitor forgets it.
 type Monitor struct {
 	client            *http.Client
 	clock             Clock
@@ -64,16 +64,18 @@ type Monitor struct {
 	deadMansSwitchURL string
 	log               *slog.Logger
 	ready             atomic.Bool
-	rejected          atomic.Bool // since an alert was dropped, as it can never be sent
 	sender            alertSender
 	tracer            trace.Tracer
 
-	// mu guards checks, unsaved, unsent, and whether an unsent alert was sent. It's never held while saving
-	// changes or sending alerts.
+	// mu guards checks, unsaved, unsent, rejected, and changes to whether an unsent alert was sent. It's
+	// never held while saving changes or sending alerts.
 	mu      sync.Mutex
 	checks  map[model.ID]*checkState
 	unsaved []*transition
 	unsent  []*unsentAlert
+
+	// rejected is the time of the oldest alert dropped as it can never be sent, or zero if there's none.
+	rejected time.Time
 
 	// configMu is held while changing check configuration, so one change runs at a time.
 	configMu sync.Mutex
@@ -104,7 +106,7 @@ type unsentAlert struct {
 	parent trace.SpanContext // parent of the span of the first attempt to send it
 
 	// sent is true once the alert has been sent, or dropped as it can never be sent, but deleting it from
-	// the database failed. Only the deliverer changes it.
+	// the database failed. Only the deliverer changes it, so the deliverer reads it without holding mu.
 	sent bool
 }
 
@@ -280,23 +282,22 @@ func (m *Monitor) Tick(ctx context.Context) error {
 }
 
 // deadMansSwitchPauseReason says why the dead man's switch isn't called now, or is empty if it is: an alert
-// was rejected since the monitor was created, or a change or alert has waited more than 5 minutes to be
-// saved and sent.
+// rejected since the monitor was created, or a change or alert that wasn't saved and sent, has waited more
+// than 5 minutes.
 func (m *Monitor) deadMansSwitchPauseReason() string {
-	if m.rejected.Load() {
-		return "alert rejected"
-	}
-
 	now := m.clock.Now()
-	waitedTooLong := func(a model.Alert) bool {
-		return now.Sub(a.Time) > 5*time.Minute
+	waitedTooLong := func(t time.Time) bool {
+		return now.Sub(t) > 5*time.Minute
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if slices.ContainsFunc(m.unsaved, func(t *transition) bool { return waitedTooLong(t.alert) }) ||
-		slices.ContainsFunc(m.unsent, func(a *unsentAlert) bool { return !a.sent && waitedTooLong(a.Alert) }) {
+	if !m.rejected.IsZero() && waitedTooLong(m.rejected) {
+		return "alert rejected"
+	}
+	if slices.ContainsFunc(m.unsaved, func(t *transition) bool { return waitedTooLong(t.alert.Time) }) ||
+		slices.ContainsFunc(m.unsent, func(a *unsentAlert) bool { return !a.sent && waitedTooLong(a.Time) }) {
 		return "alert waited more than 5 minutes"
 	}
 	return ""
@@ -477,16 +478,22 @@ func (m *Monitor) sendLocked(ctx context.Context) bool {
 
 		if !a.sent {
 			sendCtx := withParent(ctx, &a.parent)
-			if err := m.sender.SendAlert(sendCtx, a.Alert); err != nil {
-				if !errors.Is(err, errAlertRejected) {
-					m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
-					return false
-				}
-				m.log.Error("Alert rejected, dropping it and not calling the dead man's switch until a restart",
-					"alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
-				m.rejected.Store(true)
+			err := m.sender.SendAlert(sendCtx, a.Alert)
+			rejected := errors.Is(err, errAlertRejected)
+			if err != nil && !rejected {
+				m.log.Error("Error sending alert, trying again next tick", "alert_id", a.ID, "error", err)
+				return false
 			}
+			if rejected {
+				m.log.Error("Alert rejected, dropping it, but counting it as waiting for as long as the monitor lives",
+					"alert_id", a.ID, "check_id", a.CheckID, "status", a.Status, "error", err)
+			}
+
+			// Both change together, so the alert never looks like it's neither waiting nor rejected.
 			m.mu.Lock()
+			if rejected && (m.rejected.IsZero() || a.Time.Before(m.rejected)) {
+				m.rejected = a.Time
+			}
 			a.sent = true
 			m.mu.Unlock()
 		}
